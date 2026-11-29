@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -267,7 +268,11 @@ class TestPreregReportCheck(unittest.TestCase):
         self.assertEqual(parse_markdown_tables(md), ())
 
     def test_cli_check_report_json_and_missing_input_exit_2(self) -> None:
-        env = {"PYTHONPATH": str(REPO_ROOT / "src")}
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(REPO_ROOT / "src"),
+            "EPISTEMIC_HOOKS_DISABLE_GLOBAL_CONFIG": "1",
+        }
         proc_missing = subprocess.run(
             [
                 sys.executable,
