@@ -1,0 +1,61 @@
+{
+  "provenance_mode": "strict",
+  "governed_doc_globs": [
+    "docs/**/*.md",
+    "STATUS.md",
+    "DECISIONS.md",
+    "CHANGELOG.md",
+    "REPORT.md",
+    "experiments/**/REPORT.md"
+  ],
+  "check_doc_citations": true,
+  "citation_sentinel": "<!-- epistemic_citations -->",
+  "forbid_placeholder_times": true,
+  "max_clock_skew_seconds": 300,
+  "transcript_scan_bytes": 524288,
+  "transcript_max_rows": 4000,
+  "query_command_patterns": [
+    "\\.parquet\\b",
+    "\\.duckdb\\b",
+    "\\.sqlite\\b",
+    "\\.csv\\b",
+    "read_parquet",
+    "scan_parquet",
+    "duckdb",
+    "psql\\b",
+    "sqlite3\\b",
+    "jq\\b",
+    "grep\\b",
+    "rg\\b",
+    "pytest\\b",
+    "unittest\\b"
+  ],
+  "query_tool_names": [
+    "grep_search",
+    "find_by_name",
+    "read_file",
+    "Grep",
+    "Glob",
+    "Read"
+  ],
+  "absence_claim_patterns": [
+    "\\b(?:unobservable|not observable|cannot be (?:observed|measured)|not in the (?:data|logs|table|schema)|no (?:data|records|signal|evidence|rows|metrics) (?:for|in|on|at))\\b"
+  ],
+  "empirical_recall_patterns": [
+    "\\b(?:p99 latency|validation loss|cache hit rate)\\s+(?:is|was|averaged|measured)\\s+\\d+(?:\\.\\d+)?\\b"
+  ],
+  "source_citation_patterns": [
+    "\\.(?:parquet|csv|tsv|log|json|toml|yaml|yml|sql|py|md)\\b"
+  ],
+  "require_owner_quotes_on_attribution": true,
+  "routes_ledger_heading": "## Verified Routes",
+  "enabled_guards": {
+    "numeric_provenance": true,
+    "clock_sanity": true,
+    "doc_citations": true,
+    "absence_claims": true,
+    "empirical_recall": true,
+    "attribution_quotes": true,
+    "unreachable_routes": true
+  }
+}

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none" role="img" aria-label="epistemic-hooks">
+  <rect width="32" height="32" rx="6" fill="#F6F7F2"/>
+  <rect x="0.5" y="0.5" width="31" height="31" rx="5.5" stroke="#9FBBCD" stroke-opacity="0.6" stroke-width="1"/>
+  <g id="verification-gate-mark">
+    <path id="evidence-beam" d="M4.5 14.2H12.2L10.4 17.8H4.5Z" fill="#9FBBCD"/>
+    <path id="gate-pillars" d="M11 6.5H14.5V12.5H11ZM11 19.5H14.5V25.5H11ZM17.5 6.5H21V11.2H17.5ZM17.5 20.8H21V25.5H17.5Z" fill="#1E292D"/>
+    <path id="gate-check" d="M12.6 16.4L15.4 19.2L24.8 9.8L27.2 12.2L15.4 24L10.2 18.8Z" fill="#1E292D"/>
+    <rect x="23" y="18.2" width="4.5" height="2.4" fill="#9FBBCD"/>
+  </g>
+</svg>

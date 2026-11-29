@@ -1,0 +1,317 @@
+"""Tests for PreToolUse numeric provenance verification and Antigravity hydration."""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from epistemic_hooks.adapters import decide, evaluate_payload  # noqa: E402
+from epistemic_hooks.config import EpistemicConfig  # noqa: E402
+from epistemic_hooks.transcript import clear_transcript_cache, read_transcript  # noqa: E402
+from tests.helpers import write_jsonl  # noqa: E402
+
+
+class TestNumericProvenance(unittest.TestCase):
+    def setUp(self) -> None:
+        clear_transcript_cache()
+
+    def test_advisory_vs_strict_modes_both_harnesses(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "STATUS.md").write_text("Baseline p99 latency: 142.80 ms.\n", encoding="utf-8")
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Update STATUS.md"},
+                    {"step_index": 2, "type": "TOOL_RESULT", "content": "p99_ms=112.40"},
+                ],
+            )
+
+            agy_payload = {
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tr),
+                "toolCall": {
+                    "name": "edit_file",
+                    "args": {
+                        "Path": "STATUS.md",
+                        "Target": "Baseline p99 latency: 142.80 ms.",
+                        "Replacement": "Baseline p99 latency: 142.80 ms; candidate: 99.45 ms.",
+                    },
+                },
+            }
+            cc_payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(ws),
+                "transcript_path": str(tr),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "STATUS.md",
+                    "old_string": "Baseline p99 latency: 142.80 ms.",
+                    "new_string": "Baseline p99 latency: 142.80 ms; candidate: 99.45 ms.",
+                },
+            }
+
+            # Advisory mode allows with concise context/reason.
+            cfg_adv = EpistemicConfig(provenance_mode="advisory")
+            resp_agy_adv = decide(agy_payload, cfg_adv)
+            self.assertEqual(resp_agy_adv["decision"], "allow")
+            self.assertIn("provenance.unverified_figure", resp_agy_adv["reason"])
+            self.assertIn("99.45", resp_agy_adv["reason"])
+
+            resp_cc_adv = decide(cc_payload, cfg_adv)
+            hso_adv = resp_cc_adv["hookSpecificOutput"]
+            self.assertEqual(hso_adv["hookEventName"], "PreToolUse")
+            self.assertIn("provenance.unverified_figure", hso_adv["additionalContext"])
+            self.assertIn("99.45", hso_adv["additionalContext"])
+
+            # Strict mode denies on both harnesses.
+            cfg_strict = EpistemicConfig(provenance_mode="strict")
+            resp_agy_strict = decide(agy_payload, cfg_strict)
+            self.assertEqual(resp_agy_strict["decision"], "deny")
+            self.assertIn("provenance.unverified_figure", resp_agy_strict["reason"])
+
+            resp_cc_strict = decide(cc_payload, cfg_strict)
+            hso_strict = resp_cc_strict["hookSpecificOutput"]
+            self.assertEqual(hso_strict["permissionDecision"], "deny")
+            self.assertIn("provenance.unverified_figure", hso_strict["permissionDecisionReason"])
+
+    def test_verified_figures_comma_and_signed_variants_pass(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "summary.md").write_text("# Summary\n", encoding="utf-8")
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Document query results."},
+                    {
+                        "step_index": 2,
+                        "type": "TOOL_RESULT",
+                        "content": "rows_per_sec=1234.56, delta_ms=-18.25, val_loss=0.3142",
+                    },
+                ],
+            )
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(ws),
+                "transcript_path": str(tr),
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": "docs/summary.md",
+                    "content": (
+                        "# Summary\n\n"
+                        "Throughput reached 1,234.56 req/s with latency shift -18.25 ms "
+                        "and validation loss 0.3142.\n"
+                    ),
+                },
+            }
+            cfg = EpistemicConfig(provenance_mode="strict")
+            self.assertEqual(decide(payload, cfg), {})
+
+    def test_ignores_existing_semver_dates_ranges_headings_and_code_fences(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            (ws / "docs").mkdir(parents=True)
+            (ws / "docs" / "guide.md").write_text(
+                "# Guide\n\nExisting baseline latency: 142.85 ms.\n",
+                encoding="utf-8",
+            )
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [{"step_index": 1, "type": "USER_INPUT", "content": "Update guide."}],
+            )
+            payload = {
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tr),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "docs/guide.md",
+                        "Content": (
+                            "# Guide\n\n"
+                            "## 3.2 Release Notes\n\n"
+                            "Existing baseline latency: 142.85 ms.\n"
+                            "Released v1.2.3 on 2026-06-15T10:30:00Z (commit range abc1234..def5678).\n"
+                            "Connected to 10.0.0.1 without error.\n"
+                            "See Section 4.1 for details.\n\n"
+                            "```python\n"
+                            "synthetic_example = 987.65\n"
+                            "```\n"
+                        ),
+                    },
+                },
+            }
+            cfg = EpistemicConfig(provenance_mode="strict")
+            self.assertEqual(decide(payload, cfg), {"decision": "allow"})
+
+    def test_assistant_prose_and_user_input_never_corroborate_figures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Maybe p99 is 77.77 ms?"},
+                    {"step_index": 2, "type": "SYSTEM_MESSAGE", "content": "Note: 77.77"},
+                    {"step_index": 3, "type": "CHECKPOINT", "content": "Checkpoint 77.77"},
+                    {
+                        "step_index": 4,
+                        "type": "PLANNER_RESPONSE",
+                        "content": "I recall latency was 77.77 ms.",
+                        "thinking": "77.77 sounds plausible.",
+                    },
+                ],
+            )
+            payload = {
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tr),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "REPORT.md",
+                        "Content": "Measured p99 latency: 77.77 ms.\n",
+                    },
+                },
+            }
+            cfg = EpistemicConfig(provenance_mode="strict")
+            resp = decide(payload, cfg)
+            self.assertEqual(resp["decision"], "deny")
+            self.assertIn("77.77", resp["reason"])
+
+    def test_antigravity_truncated_fields_hydrates_from_transcript_full(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            logs_dir = Path(tmp) / "logs"
+            compact = logs_dir / "transcript.jsonl"
+            full = logs_dir / "transcript_full.jsonl"
+
+            padding = "x" * 2048
+            write_jsonl(
+                compact,
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Analyze parquet latency."},
+                    {
+                        "step_index": 2,
+                        "type": "TOOL_RESULT",
+                        "content": "truncated preview...",
+                        "truncated_fields": ["content"],
+                    },
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Writing REPORT.md."},
+                ],
+            )
+            write_jsonl(
+                full,
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Analyze parquet latency."},
+                    {
+                        "step_index": 2,
+                        "type": "TOOL_RESULT",
+                        "content": f"{padding}\nexact_p99_ms=64.318\n{padding}",
+                    },
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "content": "Writing REPORT.md."},
+                ],
+            )
+
+            snap = read_transcript(str(compact), scan_bytes=4096)
+            self.assertEqual(snap.hydrated_steps, (2,))
+            self.assertIn("64.318", snap.evidence_joined)
+
+            payload = {
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(compact),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "REPORT.md",
+                        "Content": "Observed exact p99 latency: 64.318 ms.\n",
+                    },
+                },
+            }
+            cfg = EpistemicConfig(provenance_mode="strict", transcript_scan_bytes=4096)
+            self.assertEqual(decide(payload, cfg), {"decision": "allow"})
+
+    def test_allow_derived_figures_override_and_code_span_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [{"step_index": 1, "type": "USER_INPUT", "content": "Compute ratio."}],
+            )
+            base_payload = {
+                "hookEventName": "PreToolUse",
+                "workspacePaths": [str(ws)],
+                "transcriptPath": str(tr),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "DECISIONS.md",
+                        "Content": "Derived speedup ratio: 2.75.\n",
+                    },
+                },
+            }
+            cfg = EpistemicConfig(provenance_mode="strict")
+
+            # Quoted flag inside inline backticks must NOT bypass.
+            quoted = dict(base_payload, lastUserInput="Explain `[allow-derived-figures]` in DECISIONS.md")
+            self.assertEqual(decide(quoted, cfg)["decision"], "deny")
+
+            # Unquoted flag bypasses provenance.unverified_figure.
+            active = dict(base_payload, lastUserInput="Record ratio [allow-derived-figures]")
+            dec = evaluate_payload(active, cfg)
+            self.assertEqual(dec.action, "allow")
+            self.assertIn("allow-derived-figures", dec.turn_flags)
+
+    def test_bash_redirection_and_multiedit_governed_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "STATUS.md").write_text("alpha: 1.00\nbeta: 2.00\n", encoding="utf-8")
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [{"step_index": 1, "type": "USER_INPUT", "content": "Update STATUS.md"}],
+            )
+            cfg = EpistemicConfig(provenance_mode="strict")
+
+            bash_payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(ws),
+                "transcript_path": str(tr),
+                "tool_name": "Bash",
+                "tool_input": {"command": 'echo "p99 latency: 55.91 ms" >> STATUS.md'},
+            }
+            resp_bash = decide(bash_payload, cfg)
+            self.assertEqual(resp_bash["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("55.91", resp_bash["hookSpecificOutput"]["permissionDecisionReason"])
+
+            multi_payload = {
+                "hook_event_name": "PreToolUse",
+                "cwd": str(ws),
+                "transcript_path": str(tr),
+                "tool_name": "MultiEdit",
+                "tool_input": {
+                    "file_path": "STATUS.md",
+                    "edits": [
+                        {"old_string": "alpha: 1.00", "new_string": "alpha: 1.00"},
+                        {"old_string": "beta: 2.00", "new_string": "beta: 3.14"},
+                    ],
+                },
+            }
+            resp_multi = decide(multi_payload, cfg)
+            self.assertEqual(resp_multi["hookSpecificOutput"]["permissionDecision"], "deny")
+            self.assertIn("3.14", resp_multi["hookSpecificOutput"]["permissionDecisionReason"])
+
+
+if __name__ == "__main__":
+    unittest.main()

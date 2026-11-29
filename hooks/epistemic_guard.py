@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Cross-harness PreToolUse/Stop/SubagentStop hook entrypoint for epistemic-hooks."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_SRC_DIR = Path(__file__).resolve().parents[1] / "src"
+if str(_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(_SRC_DIR))
+
+from epistemic_hooks import (  # noqa: E402
+    ANTIGRAVITY_KEYS,
+    CLAUDE_CODE_KEYS,
+    DECIMAL_FIGURE_RE,
+    EDIT_WRITE_TOOLS,
+    SHELL_COMMAND_TOOLS,
+    CheckResult,
+    ClaimViolation,
+    ClockCitationViolation,
+    DocumentWriteIntent,
+    EnabledGuards,
+    EpistemicConfig,
+    HookDecision,
+    NormalizedTurn,
+    ProvenanceResult,
+    ReportAudit,
+    TranscriptSnapshot,
+    __version__,
+    audit_report,
+    build_wire_response,
+    check_doc_citations,
+    check_future_timestamps,
+    check_numeric_provenance,
+    check_placeholder_timestamps,
+    clear_transcript_cache,
+    decide,
+    detect_harness,
+    evaluate_payload,
+    evaluate_stop_claims,
+    extract_decimal_figures,
+    extract_turn_flags,
+    extract_write_intents,
+    fail_open_response,
+    figure_in_evidence,
+    format_report_audit,
+    glob_to_regex,
+    load_config,
+    matches_governed_doc,
+    parse_iso_timestamp,
+    read_transcript,
+    strip_code_spans,
+    strip_fenced_code_blocks,
+    strip_inline_code_spans,
+    turn_has_query_evidence,
+)
+from epistemic_hooks.cli import format_explanation, main  # noqa: E402
+
+__all__ = [
+    "ANTIGRAVITY_KEYS",
+    "CLAUDE_CODE_KEYS",
+    "DECIMAL_FIGURE_RE",
+    "EDIT_WRITE_TOOLS",
+    "SHELL_COMMAND_TOOLS",
+    "CheckResult",
+    "ClaimViolation",
+    "ClockCitationViolation",
+    "DocumentWriteIntent",
+    "EnabledGuards",
+    "EpistemicConfig",
+    "HookDecision",
+    "NormalizedTurn",
+    "ProvenanceResult",
+    "ReportAudit",
+    "TranscriptSnapshot",
+    "__version__",
+    "audit_report",
+    "build_wire_response",
+    "check_doc_citations",
+    "check_future_timestamps",
+    "check_numeric_provenance",
+    "check_placeholder_timestamps",
+    "clear_transcript_cache",
+    "decide",
+    "detect_harness",
+    "evaluate_payload",
+    "evaluate_stop_claims",
+    "extract_decimal_figures",
+    "extract_turn_flags",
+    "extract_write_intents",
+    "fail_open_response",
+    "figure_in_evidence",
+    "format_explanation",
+    "format_report_audit",
+    "glob_to_regex",
+    "load_config",
+    "main",
+    "matches_governed_doc",
+    "parse_iso_timestamp",
+    "read_transcript",
+    "strip_code_spans",
+    "strip_fenced_code_blocks",
+    "strip_inline_code_spans",
+    "turn_has_query_evidence",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

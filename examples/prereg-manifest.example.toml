@@ -1,0 +1,18 @@
+[experiment]
+name = "redis-l2-prefetch-p99-ablation"
+primary_question = "Does partitioned L2 cache prefetching reduce API p99 latency below 110 ms without increasing error rate?"
+baseline_metrics = ["142.8", "0.0041"]
+allowed_write_paths = [
+  "experiments/redis-l2-prefetch",
+  "logs/redis-l2-prefetch",
+]
+
+[evidence]
+valid_grades = ["measured", "argued", "asserted"]
+
+[git]
+registration_globs = [
+  "registration*",
+  "hypothes*",
+  "prereg*",
+]
