@@ -123,7 +123,7 @@ def evaluate_stop_claims(
     turn_flags: frozenset[str] = frozenset(),
 ) -> tuple[ClaimViolation, ...]:
     """Evaluate all four Stop / SubagentStop epistemic claim guards."""
-    fenced_stripped = strip_thinking_blocks(strip_fenced_code_blocks(assistant_text))
+    fenced_stripped = strip_fenced_code_blocks(strip_thinking_blocks(assistant_text))
     if not fenced_stripped.strip():
         return ()
 

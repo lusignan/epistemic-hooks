@@ -319,7 +319,12 @@ def _extract_sed_perl_intents(
     script_text = "\n".join(scripts)
     intents: list[DocumentWriteIntent] = []
     for target in files:
-        if not matches_governed_doc(target, config.governed_doc_globs, cwd=cwd):
+        if not matches_governed_doc(
+            target,
+            config.governed_doc_globs,
+            cwd=cwd,
+            exclude_globs=config.exclude_doc_globs,
+        ):
             continue
         existing = _read_existing_file(target, cwd=cwd)
         full_candidate = existing
@@ -380,7 +385,12 @@ def _extract_python_inline_intents(
             cleaned_s
             and "\n" not in cleaned_s
             and cleaned_s not in governed_targets
-            and matches_governed_doc(cleaned_s, config.governed_doc_globs, cwd=cwd)
+            and matches_governed_doc(
+                cleaned_s,
+                config.governed_doc_globs,
+                cwd=cwd,
+                exclude_globs=config.exclude_doc_globs,
+            )
         ):
             governed_targets.append(cleaned_s)
 
@@ -433,7 +443,12 @@ def _extract_cp_mv_intents(
 
     for src in srcs:
         target = f"{dst.rstrip('/')}/{Path(src).name}" if dst_is_dir else dst
-        if not matches_governed_doc(target, config.governed_doc_globs, cwd=cwd):
+        if not matches_governed_doc(
+            target,
+            config.governed_doc_globs,
+            cwd=cwd,
+            exclude_globs=config.exclude_doc_globs,
+        ):
             continue
         existing = _read_existing_file(target, cwd=cwd)
         src_text = _read_existing_file(src, cwd=cwd)
@@ -471,7 +486,12 @@ def _extract_shell_write_intents(
             or candidate in seen_redir_targets
         ):
             continue
-        if matches_governed_doc(candidate, config.governed_doc_globs, cwd=cwd):
+        if matches_governed_doc(
+            candidate,
+            config.governed_doc_globs,
+            cwd=cwd,
+            exclude_globs=config.exclude_doc_globs,
+        ):
             seen_redir_targets.add(candidate)
             target_modes.append((candidate, op == ">>"))
 
@@ -495,7 +515,12 @@ def _extract_shell_write_intents(
                 or candidate in seen_redir_targets
             ):
                 continue
-            if matches_governed_doc(candidate, config.governed_doc_globs, cwd=cwd):
+            if matches_governed_doc(
+                candidate,
+                config.governed_doc_globs,
+                cwd=cwd,
+                exclude_globs=config.exclude_doc_globs,
+            ):
                 seen_redir_targets.add(candidate)
                 target_modes.append((candidate, is_append))
 
@@ -560,8 +585,13 @@ def extract_write_intents(
     cwd: str = "",
 ) -> list[DocumentWriteIntent]:
     """Extract governed-document write intents from edit/write or shell tool calls."""
-    short_tool = tool_name.split(":")[-1].split(".")[-1]
-    effective_tool = tool_name if (tool_name in SHELL_COMMAND_TOOLS or tool_name in EDIT_WRITE_TOOLS) else short_tool
+    normalized_name = tool_name.strip()
+    short_name = normalized_name.split(":")[-1].split(".")[-1]
+    effective_tool = (
+        normalized_name
+        if (normalized_name in SHELL_COMMAND_TOOLS or normalized_name in EDIT_WRITE_TOOLS)
+        else short_name
+    )
 
     if effective_tool in SHELL_COMMAND_TOOLS:
         cmd = _first_str(tool_args, ("command", "CommandLine", "cmd"))
@@ -573,7 +603,12 @@ def extract_write_intents(
         return []
 
     target_path = _first_str(tool_args, ("file_path", "Path", "TargetFile", "path"))
-    if not target_path or not matches_governed_doc(target_path, config.governed_doc_globs, cwd=cwd):
+    if not target_path or not matches_governed_doc(
+        target_path,
+        config.governed_doc_globs,
+        cwd=cwd,
+        exclude_globs=config.exclude_doc_globs,
+    ):
         return []
 
     if effective_tool in ("Write", "write_file", "write_to_file"):
@@ -688,8 +723,7 @@ def _read_existing_file(target_path: str, cwd: str = "") -> str:
 
 
 def _scrub_non_empirical_numbers(text: str, *, include_inline_code: bool = False) -> str:
-    cleaned = strip_fenced_code_blocks(text)
-    cleaned = strip_thinking_blocks(cleaned)
+    cleaned = strip_fenced_code_blocks(strip_thinking_blocks(text))
     cleaned = _MD_LINK_URL_RE.sub("]()", cleaned)
     if not include_inline_code:
         cleaned = strip_inline_code_spans(cleaned)

@@ -15,7 +15,9 @@ if str(_SRC_DIR) not in sys.path:
 
 from epistemic_hooks import (  # noqa: E402
     DEFAULT_FORBIDDEN_LOG_SUFFIXES,
+    DEFAULT_IGNORED_URI_SCHEMES,
     VALID_CHECK_STATUSES,
+    VALID_STOP_SCAN_MODES,
     ReportConfig,
     strip_thinking_blocks,
 )
@@ -374,6 +376,72 @@ class TestCrossHarnessAdapters(unittest.TestCase):
                 ),
                 {"decision": "allow"},
             )
+
+    def test_edge_case_config_keys_validation_warnings_and_exports(self) -> None:
+        self.assertEqual(VALID_STOP_SCAN_MODES, frozenset({"touched_only", "all_governed"}))
+        for scheme in ("sidecar://", "customization://", "command:", "vscode:", "jetbrains:"):
+            self.assertIn(scheme, DEFAULT_IGNORED_URI_SCHEMES)
+
+        # Verify valid values persist even through load_config's warning-copy EpistemicConfig reconstruction.
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            (ws / ".agents").mkdir(parents=True)
+            (ws / ".agents" / "epistemic.json").write_text(
+                json.dumps(
+                    {
+                        "exclude_doc_globs": ["docs/archive/**"],
+                        "ignored_uri_schemes": ["SIDECAR://", "CustomApp", "sidecar://"],
+                        "allow_external_existing_file_uris": False,
+                        "stop_scan_mode": "ALL_GOVERNED",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_backup = dict(os.environ)
+            os.environ["EPISTEMIC_HOOKS_DISABLE_GLOBAL_CONFIG"] = "1"
+            os.environ["EPISTEMIC_HOOKS_CONFIG_PATH"] = str(Path(tmp) / "missing_override.json")
+            try:
+                cfg = load_config(cwd=str(ws))
+            finally:
+                os.environ.clear()
+                os.environ.update(env_backup)
+
+            self.assertEqual(cfg.exclude_doc_globs, ("docs/archive/**",))
+            self.assertEqual(cfg.ignored_uri_schemes, ("sidecar://", "customapp"))
+            self.assertFalse(cfg.allow_external_existing_file_uris)
+            self.assertEqual(cfg.stop_scan_mode, "all_governed")
+            self.assertTrue(any("does not exist" in w for w in cfg.config_warnings))
+
+            # Verify invalid types/values emit non-crashing warnings and fall back cleanly.
+            (ws / ".agents" / "epistemic.json").write_text(
+                json.dumps(
+                    {
+                        "exclude_doc_globs": "not-a-list",
+                        "ignored_uri_schemes": ["https://", "", 123],
+                        "allow_external_existing_file_uris": "yes",
+                        "stop_scan_mode": "invalid_scan_mode",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_backup = dict(os.environ)
+            os.environ["EPISTEMIC_HOOKS_DISABLE_GLOBAL_CONFIG"] = "1"
+            os.environ.pop("EPISTEMIC_HOOKS_CONFIG_PATH", None)
+            try:
+                cfg_bad = load_config(cwd=str(ws))
+            finally:
+                os.environ.clear()
+                os.environ.update(env_backup)
+
+            self.assertEqual(cfg_bad.exclude_doc_globs, ())
+            self.assertEqual(cfg_bad.ignored_uri_schemes, ("https://",))
+            self.assertTrue(cfg_bad.allow_external_existing_file_uris)
+            self.assertEqual(cfg_bad.stop_scan_mode, "touched_only")
+            joined = "\n".join(cfg_bad.config_warnings)
+            self.assertIn("exclude_doc_globs", joined)
+            self.assertIn("ignored_uri_schemes", joined)
+            self.assertIn("allow_external_existing_file_uris", joined)
+            self.assertIn("invalid_scan_mode", joined)
 
 
 if __name__ == "__main__":

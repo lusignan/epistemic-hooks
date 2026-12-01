@@ -17,7 +17,7 @@ from .clock import (
     check_placeholder_timestamps,
 )
 from .config import EpistemicConfig, load_config, matches_governed_doc
-from .provenance import check_numeric_provenance, extract_write_intents
+from .provenance import SHELL_COMMAND_TOOLS, check_numeric_provenance, extract_write_intents
 from .transcript import (
     TranscriptSnapshot,
     read_transcript,
@@ -457,7 +457,7 @@ def _evaluate_pre_tool_use(
             deny_rules.append(future_vio.rule_id)
             deny_reasons.append(future_vio.reason)
 
-        placeholder_vio = check_placeholder_timestamps(intent.added_text, conf, strip_inline=False)
+        placeholder_vio = check_placeholder_timestamps(intent.added_text, conf, strip_inline=True)
         if placeholder_vio is not None:
             deny_rules.append(placeholder_vio.rule_id)
             deny_reasons.append(placeholder_vio.reason)
@@ -551,8 +551,84 @@ def _iter_governed_docs_on_disk(cwd: str, conf: EpistemicConfig) -> list[tuple[s
                 rel = fpath.relative_to(root_resolved).as_posix()
             except ValueError:
                 continue
-            if matches_governed_doc(rel, conf.governed_doc_globs, cwd=str(root_resolved)):
+            if matches_governed_doc(
+                rel,
+                conf.governed_doc_globs,
+                cwd=str(root_resolved),
+                exclude_globs=conf.exclude_doc_globs,
+            ):
                 found.append((rel, fpath))
+    return found
+
+
+def _parse_serialized_tool_args(serialized_args: str, tool_name: str = "") -> dict[str, Any]:
+    if not serialized_args:
+        return {}
+    short_name = tool_name.strip().split(":")[-1].split(".")[-1]
+    is_shell = tool_name in SHELL_COMMAND_TOOLS or short_name in SHELL_COMMAND_TOOLS
+    try:
+        parsed: Any = json.loads(serialized_args)
+    except ValueError:
+        return {"command": serialized_args} if is_shell else {}
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except ValueError:
+            return {"command": parsed} if is_shell else {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def _iter_touched_governed_docs_on_disk(
+    cwd: str,
+    snapshot: TranscriptSnapshot,
+    conf: EpistemicConfig,
+) -> list[tuple[str, Path]]:
+    """Return deterministic (rel_posix_path, path) entries for governed docs touched in current turn."""
+    if not cwd or not conf.governed_doc_globs:
+        return []
+    root = Path(cwd)
+    if not root.is_dir():
+        return []
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+
+    raw_candidates: list[str] = []
+    for tool_name, serialized_args in snapshot.current_turn_tool_calls:
+        parsed_args = _parse_serialized_tool_args(serialized_args, tool_name=tool_name)
+        if not parsed_args:
+            continue
+        for intent in extract_write_intents(tool_name, parsed_args, conf, cwd=str(root_resolved)):
+            if intent.target_path:
+                raw_candidates.append(intent.target_path)
+
+    raw_candidates.extend(snapshot.write_targets)
+
+    found: list[tuple[str, Path]] = []
+    seen_rel: set[str] = set()
+    for raw_target in raw_candidates:
+        cleaned = raw_target.strip()
+        if not cleaned:
+            continue
+        cand_path = Path(cleaned)
+        if not cand_path.is_absolute():
+            cand_path = root_resolved / cand_path
+        try:
+            resolved = cand_path.resolve()
+            rel = resolved.relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel in seen_rel or not resolved.is_file():
+            continue
+        if matches_governed_doc(
+            rel,
+            conf.governed_doc_globs,
+            cwd=str(root_resolved),
+            exclude_globs=conf.exclude_doc_globs,
+        ):
+            seen_rel.add(rel)
+            found.append((rel, resolved))
     return found
 
 
@@ -587,8 +663,8 @@ def _evaluate_stop(
             turn_flags=tuple(sorted(turn_flags)),
         )
 
-    combined_assistant = strip_thinking_blocks(
-        strip_fenced_code_blocks("\n\n".join(snapshot.current_turn_assistant_texts))
+    combined_assistant = strip_fenced_code_blocks(
+        strip_thinking_blocks("\n\n".join(snapshot.current_turn_assistant_texts))
     )
     rule_ids: list[str] = []
     reasons: list[str] = []
@@ -634,7 +710,12 @@ def _evaluate_stop(
     check_disk_placeholders = conf.enabled_guards.clock_sanity and conf.forbid_placeholder_times
     check_disk_citations = conf.enabled_guards.doc_citations and conf.check_doc_citations
     if cwd and (check_disk_placeholders or check_disk_citations):
-        for rel_doc, doc_path in _iter_governed_docs_on_disk(cwd, conf):
+        disk_docs = (
+            _iter_governed_docs_on_disk(cwd, conf)
+            if conf.stop_scan_mode == "all_governed"
+            else _iter_touched_governed_docs_on_disk(cwd, snapshot, conf)
+        )
+        for rel_doc, doc_path in disk_docs:
             try:
                 if doc_path.stat().st_size > _MAX_GOVERNED_DOC_BYTES:
                     continue
@@ -642,7 +723,7 @@ def _evaluate_stop(
             except OSError:
                 continue
             if check_disk_placeholders:
-                doc_ph = check_placeholder_timestamps(doc_text, conf, strip_inline=False)
+                doc_ph = check_placeholder_timestamps(doc_text, conf, strip_inline=True)
                 if doc_ph is not None:
                     rule_ids.append(doc_ph.rule_id)
                     reasons.append(f"{rel_doc}: {doc_ph.reason}")

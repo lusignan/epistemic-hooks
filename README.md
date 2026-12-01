@@ -171,8 +171,8 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 | `PreToolUse` | `provenance.unverified_figure` | `advise` (`strict` -> `deny`) | Newly added decimal figures in governed docs exist in scanned session tool outputs/inputs across file-edit tools (`Append`/`replace_all`) and shell writers (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `python -c`, `cp`/`mv`), ignoring thinking blocks, code fences, inline backticks, ISO dates, semver, git ranges, section headings, and pre-existing file figures. |
 | `PreToolUse` & `Stop` | `epistemic.transcript_unreadable` | off (`strict_transcript: true` -> `deny`/`advise`/`block`) | When `strict_transcript` is enabled, flags missing, non-file, or corrupt transcripts (`deny` on strict `PreToolUse`, `advise` on non-strict `PreToolUse`, `block`/`continue` on `Stop`/`SubagentStop`). |
 | `PreToolUse` | `clock.future_timestamp` | `deny` | Newly added ISO-8601 timestamps outside fenced blocks do not exceed `now + max_clock_skew_seconds` (exempting `expires_on`, `expires_at`, `target_eta`, `deadline`, `until`, `reset`, `quota_resets`, `valid_until`). |
-| `PreToolUse` & `Stop` | `clock.placeholder_timestamp` | `deny` / `block` | Rejects placeholder wall-clock times (`14:2x`, `09:xx`) outside thinking blocks and fenced code blocks. |
-| `PreToolUse` & `Stop` | `citations.missing_path` | `deny` / `block` | Below `citation_sentinel` (`<!-- epistemic_citations -->`, or full governed doc if `""`), verifies Markdown links and backticked repo-relative paths exist inside `cwd`. |
+| `PreToolUse` & `Stop` | `clock.placeholder_timestamp` | `deny` / `block` | Rejects placeholder wall-clock times (`14:2x`, `09:xx`) outside thinking blocks, fenced code blocks, and inline code spans (on `Stop`, governed-doc disk scanning defaults to `stop_scan_mode: "touched_only"` with optional `exclude_doc_globs`). |
+| `PreToolUse` & `Stop` | `citations.missing_path` | `deny` / `block` | Below an unquoted `citation_sentinel` (`<!-- epistemic_citations -->`, ignoring inline-backtick mentions, or full governed doc if `""`), verifies Markdown links and backticked repo-relative paths exist inside `cwd`, skipping `ignored_uri_schemes` (such as `sidecar://`, `customization://`, `command:`, `vscode:`) and allowing existing external `file://` URIs in `Stop` prose when `allow_external_existing_file_uris` is enabled. |
 | `Stop` / `SubagentStop` | `claims.unqueried_absence` | `block` / `continue` | Blocks absence claims (`not in the data`, `no records for`, `unobservable`) outside thinking/code spans unless a non-write query tool/command ran in the current turn. |
 | `Stop` / `SubagentStop` | `claims.unqueried_recall` | `block` / `continue` | When `empirical_recall_patterns` is configured, blocks empirical recall prose lacking both a current-turn query and a source file citation. |
 | `Stop` / `SubagentStop` | `claims.unquoted_attribution` | `block` / `continue` | Blocks user/owner attribution claims lacking a verbatim prose quote (`"..."` or curly quotes of `>= 12` chars outside inline code spans). |
@@ -232,7 +232,7 @@ epistemic-hooks/
 ├── examples/             # Workspace epistemic.json and prereg-manifest.toml templates
 ├── assets/               # Pure-path SVG favicon, emblem logo, and 1280x640 OpenGraph card
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_epistemic.py)
-├── tests/                # 54 stdlib unittest tests covering provenance, claims, clock, 12-check prereg, adapters & hygiene
+├── tests/                # 61 stdlib unittest tests covering provenance, claims, clock, 12-check prereg, adapters & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hydration, wire contracts & benchmarks)
 ```
 

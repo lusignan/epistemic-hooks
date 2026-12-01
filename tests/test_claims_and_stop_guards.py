@@ -471,6 +471,74 @@ class TestClaimsAndStopGuards(unittest.TestCase):
             self.assertEqual(dec.action, "block")
             self.assertIn("claims.unqueried_absence", dec.rule_ids)
 
+    def test_thinking_blocks_with_closed_and_unclosed_fences_preserve_real_prose(self) -> None:
+        from epistemic_hooks.transcript import strip_thinking_blocks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            cfg = EpistemicConfig.default()
+
+            # 1. Closed fenced code block inside <thinking> must be stripped cleanly without leaking.
+            closed_in_thinking = (
+                "<thinking>\n"
+                "```md\n"
+                "<!-- epistemic_citations -->\n"
+                "- [ghost](src/ghost.py)\n"
+                "```\n"
+                "There is no data in the table.\n"
+                "</thinking>\n"
+                "Summary completed cleanly."
+            )
+            stripped_closed = strip_thinking_blocks(closed_in_thinking)
+            self.assertNotIn("epistemic_citations", stripped_closed)
+            self.assertNotIn("no data in the table", stripped_closed)
+            self.assertIn("Summary completed cleanly.", stripped_closed)
+            self.assertEqual(stripped_closed.count("\n"), closed_in_thinking.count("\n"))
+
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "Stop",
+                        "workspacePaths": [str(ws)],
+                        "continuationActive": False,
+                        "lastAssistantMessage": closed_in_thinking,
+                    },
+                    cfg,
+                ),
+                {"decision": "allow"},
+            )
+
+            # 2. Unclosed code fence inside <thinking> must NOT blank real prose after </thinking>.
+            unclosed_in_thinking = (
+                "<thinking>\n"
+                "```python\n"
+                "def draft():\n"
+                "</thinking>\n"
+                "There is no data in the table. Finished at 14:2x UTC.\n"
+                "<!-- epistemic_citations -->\n"
+                "- [ghost](src/ghost.py)\n"
+            )
+            dec_unclosed = evaluate_payload(
+                {
+                    "hookEventName": "Stop",
+                    "workspacePaths": [str(ws)],
+                    "continuationActive": False,
+                    "lastAssistantMessage": unclosed_in_thinking,
+                },
+                cfg,
+            )
+            self.assertEqual(dec_unclosed.action, "block")
+            self.assertIn("claims.unqueried_absence", dec_unclosed.rule_ids)
+            self.assertIn("clock.placeholder_timestamp", dec_unclosed.rule_ids)
+            self.assertIn("citations.missing_path", dec_unclosed.rule_ids)
+
+            # 3. <thinking> inside a real fenced code block is still preserved verbatim by strip_thinking_blocks.
+            thinking_in_real_fence = "```md\n<thinking>keep</thinking>\n```\n<antThinking>drop</antThinking>ok"
+            self.assertEqual(
+                strip_thinking_blocks(thinking_in_real_fence),
+                "```md\n<thinking>keep</thinking>\n```\nok",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

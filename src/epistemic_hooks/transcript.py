@@ -14,11 +14,28 @@ _BG_TASK_DONE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
-_INLINE_CODE_RE = re.compile(r"(`+)([^`\n]+?)\1")
+_INLINE_CODE_RE = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+_THINKING_TAG_NAMES: tuple[str, ...] = (
+    "thinking",
+    "thought",
+    "thoughts",
+    "antThinking",
+    "antml:thinking",
+    "redacted_thinking",
+)
+_THINKING_TAG_PATTERN = "|".join(re.escape(tag) for tag in _THINKING_TAG_NAMES)
 _THINKING_BLOCK_RE = re.compile(
-    r"<(thinking|thought|thoughts|antThinking|antml:thinking|redacted_thinking)\b[^>]*>.*?</\1>",
+    rf"<({_THINKING_TAG_PATTERN})\b[^>]*>.*?</\1>",
     re.IGNORECASE | re.DOTALL,
 )
+_THINKING_OPEN_RE = re.compile(
+    rf"<({_THINKING_TAG_PATTERN})\b[^>]*>",
+    re.IGNORECASE,
+)
+_THINKING_CLOSE_RES: dict[str, re.Pattern[str]] = {
+    tag.lower(): re.compile(rf"</{re.escape(tag)}>", re.IGNORECASE)
+    for tag in _THINKING_TAG_NAMES
+}
 _EXCLUDED_THINKING_KEYS: frozenset[str] = frozenset(
     {"thinking", "thought", "thoughts", "reasoning", "reasoning_content"}
 )
@@ -37,6 +54,21 @@ _ANTIGRAVITY_ROW_TYPES: frozenset[str] = frozenset(
         "GENERIC",
     }
 )
+
+_WRITE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "edit_file",
+        "write_file",
+        "write_to_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+
+_WRITE_TARGET_ARG_KEYS: tuple[str, ...] = ("file_path", "Path", "TargetFile", "path")
 
 _CACHE_MAX_ENTRIES = 8
 _CacheKey = tuple[str, int, int, int, int, int, int]
@@ -68,6 +100,7 @@ class TranscriptSnapshot:
     hydrated_steps: tuple[int, ...] = ()
     evidence_joined: str = ""
     unreadable_reason: str = ""
+    write_targets: tuple[str, ...] = ()
 
     @property
     def unreadable(self) -> bool:
@@ -94,6 +127,7 @@ class TranscriptSnapshot:
             hydrated_steps=(),
             evidence_joined="",
             unreadable_reason=unreadable_reason,
+            write_targets=(),
         )
 
     def with_last_assistant_message(self, message: str) -> TranscriptSnapshot:
@@ -115,6 +149,7 @@ class TranscriptSnapshot:
             hydrated_steps=self.hydrated_steps,
             evidence_joined=self.evidence_joined,
             unreadable_reason=self.unreadable_reason,
+            write_targets=self.write_targets,
         )
 
 
@@ -130,40 +165,54 @@ def strip_thinking_blocks(text: str) -> str:
     if "```" not in text and "~~~" not in text:
         return _THINKING_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
 
-    lines = text.splitlines(keepends=True)
     parts: list[str] = []
-    prose_buf: list[str] = []
-    fence_char = ""
-    fence_len = 0
+    pos = 0
+    n = len(text)
 
-    def _flush_prose() -> None:
-        if prose_buf:
-            chunk = "".join(prose_buf)
-            parts.append(
-                _THINKING_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), chunk)
-            )
-            prose_buf.clear()
+    while pos < n:
+        nl = text.find("\n", pos)
+        line_end = n if nl == -1 else nl + 1
+        at_line_start = pos == 0 or text[pos - 1] == "\n"
 
-    for line in lines:
-        raw_line = line.rstrip("\r\n")
-        if not fence_char:
-            match = _FENCE_OPEN_RE.match(raw_line)
-            if match:
-                _flush_prose()
-                marker = match.group(1)
+        if at_line_start:
+            raw_line = text[pos:line_end].rstrip("\r\n")
+            fence_match = _FENCE_OPEN_RE.match(raw_line)
+            if fence_match:
+                marker = fence_match.group(1)
                 fence_char = marker[0]
                 fence_len = len(marker)
-                parts.append(line)
-            else:
-                prose_buf.append(line)
-        else:
-            parts.append(line)
-            stripped = raw_line.strip()
-            if len(stripped) >= fence_len and all(ch == fence_char for ch in stripped):
-                fence_char = ""
-                fence_len = 0
+                parts.append(text[pos:line_end])
+                pos = line_end
+                while pos < n:
+                    nl_inner = text.find("\n", pos)
+                    inner_end = n if nl_inner == -1 else nl_inner + 1
+                    parts.append(text[pos:inner_end])
+                    stripped = text[pos:inner_end].rstrip("\r\n").strip()
+                    pos = inner_end
+                    if len(stripped) >= fence_len and all(ch == fence_char for ch in stripped):
+                        break
+                continue
 
-    _flush_prose()
+        open_match = _THINKING_OPEN_RE.search(text, pos, line_end)
+        if open_match is None:
+            parts.append(text[pos:line_end])
+            pos = line_end
+            continue
+
+        close_re = _THINKING_CLOSE_RES[open_match.group(1).lower()]
+        close_match = close_re.search(text, open_match.end())
+        if close_match is None:
+            parts.append(text[pos : open_match.end()])
+            pos = open_match.end()
+            continue
+
+        if open_match.start() > pos:
+            parts.append(text[pos : open_match.start()])
+        newline_count = text.count("\n", open_match.start(), close_match.end())
+        if newline_count:
+            parts.append("\n" * newline_count)
+        pos = close_match.end()
+
     return "".join(parts)
 
 
@@ -205,8 +254,8 @@ def strip_inline_code_spans(text: str) -> str:
 
 
 def strip_code_spans(text: str) -> str:
-    """Strip fenced code blocks, thinking blocks, and inline code spans."""
-    return strip_inline_code_spans(strip_thinking_blocks(strip_fenced_code_blocks(text)))
+    """Strip thinking blocks, fenced code blocks, and inline code spans."""
+    return strip_inline_code_spans(strip_fenced_code_blocks(strip_thinking_blocks(text)))
 
 
 def _serialize_value(val: Any) -> str:
@@ -364,6 +413,30 @@ def _is_antigravity_row(row: dict[str, Any]) -> bool:
     return "step_index" in row and isinstance(rtype, str) and rtype.isupper()
 
 
+def _extract_write_target_from_call(tool_name: str, serialized_args: str) -> str:
+    short_name = tool_name.strip().split(":")[-1].split(".")[-1]
+    if tool_name not in _WRITE_TOOL_NAMES and short_name not in _WRITE_TOOL_NAMES:
+        return ""
+    if not serialized_args:
+        return ""
+    try:
+        parsed: Any = json.loads(serialized_args)
+    except ValueError:
+        return ""
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except ValueError:
+            return ""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in _WRITE_TARGET_ARG_KEYS:
+        val = parsed.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _parse_rows(
     path_str: str,
     rows: list[dict[str, Any]],
@@ -372,6 +445,7 @@ def _parse_rows(
     evidence_blobs: list[str] = []
     current_turn_assistant_texts: list[str] = []
     current_turn_tool_calls: list[tuple[str, str]] = []
+    current_turn_write_targets: list[str] = []
     latest_user_input = ""
     turns: list[NormalizedTurn] = []
 
@@ -394,6 +468,7 @@ def _parse_rows(
                 else:
                     current_turn_assistant_texts = []
                     current_turn_tool_calls = []
+                    current_turn_write_targets = []
                     latest_user_input = text
                     turns.append(
                         NormalizedTurn(index=idx, role="user", text=text, step_index=step_idx)
@@ -413,6 +488,9 @@ def _parse_rows(
                 call_evidence: list[str] = []
                 for tool_name, serialized_args in calls:
                     current_turn_tool_calls.append((tool_name, serialized_args))
+                    target = _extract_write_target_from_call(tool_name, serialized_args)
+                    if target and target not in current_turn_write_targets:
+                        current_turn_write_targets.append(target)
                     if serialized_args:
                         evidence_blobs.append(serialized_args)
                         call_evidence.append(serialized_args)
@@ -433,6 +511,9 @@ def _parse_rows(
                 call_evidence = []
                 for tool_name, serialized_args in calls:
                     current_turn_tool_calls.append((tool_name, serialized_args))
+                    target = _extract_write_target_from_call(tool_name, serialized_args)
+                    if target and target not in current_turn_write_targets:
+                        current_turn_write_targets.append(target)
                     if serialized_args:
                         evidence_blobs.append(serialized_args)
                         call_evidence.append(serialized_args)
@@ -534,6 +615,7 @@ def _parse_rows(
                     combined = "\n".join(user_texts)
                     current_turn_assistant_texts = []
                     current_turn_tool_calls = []
+                    current_turn_write_targets = []
                     latest_user_input = combined
                     turns.append(
                         NormalizedTurn(
@@ -546,6 +628,7 @@ def _parse_rows(
             elif isinstance(content, str):
                 current_turn_assistant_texts = []
                 current_turn_tool_calls = []
+                current_turn_write_targets = []
                 latest_user_input = content
                 turns.append(NormalizedTurn(index=idx, role="user", text=content))
 
@@ -583,6 +666,9 @@ def _parse_rows(
                             if tname:
                                 cc_calls.append((tname, targs))
                                 current_turn_tool_calls.append((tname, targs))
+                                target = _extract_write_target_from_call(tname, targs)
+                                if target and target not in current_turn_write_targets:
+                                    current_turn_write_targets.append(target)
                                 if targs:
                                     evidence_blobs.append(targs)
                                     call_ev.append(targs)
@@ -623,6 +709,7 @@ def _parse_rows(
         turns=tuple(turns),
         hydrated_steps=hydrated_steps,
         evidence_joined="\n".join(evidence_tuple),
+        write_targets=tuple(current_turn_write_targets),
     )
 
 

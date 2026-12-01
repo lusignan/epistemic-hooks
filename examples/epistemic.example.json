@@ -8,8 +8,30 @@
     "REPORT.md",
     "experiments/**/REPORT.md"
   ],
+  "exclude_doc_globs": [
+    "docs/archive/**"
+  ],
   "check_doc_citations": true,
   "citation_sentinel": "<!-- epistemic_citations -->",
+  "ignored_uri_schemes": [
+    "http://",
+    "https://",
+    "mailto:",
+    "tel:",
+    "data:",
+    "javascript:",
+    "conversation://",
+    "sidecar://",
+    "customization://",
+    "command:",
+    "vscode:",
+    "vscode-insiders:",
+    "cursor:",
+    "antigravity:",
+    "jetbrains:"
+  ],
+  "allow_external_existing_file_uris": true,
+  "stop_scan_mode": "touched_only",
   "forbid_placeholder_times": true,
   "max_clock_skew_seconds": 300,
   "transcript_scan_bytes": 524288,

@@ -3,11 +3,19 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import url2pathname
 
-from .config import EpistemicConfig
-from .transcript import strip_code_spans, strip_fenced_code_blocks
+from .config import DEFAULT_IGNORED_URI_SCHEMES, EpistemicConfig
+from .transcript import (
+    strip_code_spans,
+    strip_fenced_code_blocks,
+    strip_inline_code_spans,
+    strip_thinking_blocks,
+)
 
 _TZ_ABBREV_OFFSETS: dict[str, int] = {
     "UTC": 0,
@@ -212,24 +220,55 @@ def check_placeholder_timestamps(
     )
 
 
-def _looks_like_repo_path(token: str) -> bool:
+def _is_ignored_uri(target: str, ignored_schemes: Sequence[str]) -> bool:
+    """Return True if target begins with any configured ignored URI scheme."""
+    lower = target.strip().lower()
+    if not lower:
+        return False
+    for raw_scheme in ignored_schemes:
+        scheme = raw_scheme.strip().lower()
+        if not scheme:
+            continue
+        if scheme.endswith(("://", ":")):
+            if lower.startswith(scheme):
+                return True
+        elif lower.startswith((f"{scheme}://", f"{scheme}:")):
+            return True
+    return False
+
+
+def _strip_line_col_suffix(ref: str) -> str:
+    """Strip trailing :line or :line:col segments while preserving Windows drive prefixes."""
+    base = ref
+    while ":" in base:
+        left, right = base.rsplit(":", 1)
+        if right.isdigit() and len(left) > 1:
+            base = left
+        else:
+            break
+    return base
+
+
+def _looks_like_repo_path(
+    token: str,
+    ignored_schemes: Sequence[str] = DEFAULT_IGNORED_URI_SCHEMES,
+) -> bool:
     if not token or any(ch.isspace() for ch in token):
         return False
     if any(ch in token for ch in ("*", "?", "<", ">", "{", "}", "|", "$", "~")):
         return False
-    lower = token.lower()
-    if lower.startswith(("http://", "https://", "mailto:", "tel:", "data:", "javascript:", "conversation://")):
+    if _is_ignored_uri(token, ignored_schemes):
         return False
     if token.startswith(("-", "#", "/")):
         return False
     # Reject URL-style schemes
     if "://" in token:
         return False
-    # Strip optional :line or #anchor suffix
+    # Strip optional :line / :line:col or #anchor suffix
     base = token.split("#", 1)[0].split("?", 1)[0]
-    if ":" in base:
+    while ":" in base:
         left, right = base.rsplit(":", 1)
-        if right.isdigit():
+        if right.isdigit() and len(left) > 1:
             base = left
         else:
             return False
@@ -246,16 +285,44 @@ def _looks_like_repo_path(token: str) -> bool:
     return ext in _KNOWN_FILE_EXTENSIONS
 
 
-def _resolve_repo_path_exists(raw_ref: str, cwd: Path, doc_dir: Path | None) -> bool:
+def _resolve_repo_path_exists(
+    raw_ref: str,
+    cwd: Path,
+    doc_dir: Path | None,
+    *,
+    allow_external_file_uri: bool = False,
+) -> bool:
     ref = raw_ref.split("#", 1)[0].split("?", 1)[0].strip()
     if not ref:
         return True
-    if ref.startswith("file://"):
-        ref = ref[7:]
-    if ":" in ref and not Path(ref).is_absolute():
-        left, right = ref.rsplit(":", 1)
-        if right.isdigit():
-            ref = left
+    is_file_uri = ref.lower().startswith("file://")
+    if is_file_uri:
+        parsed = urlsplit(ref)
+        clean_path = _strip_line_col_suffix(parsed.path)
+        netloc = parsed.netloc
+        try:
+            if netloc and netloc.lower() != "localhost":
+                if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
+                    ref = url2pathname(f"/{netloc}{clean_path}")
+                else:
+                    ref = url2pathname(f"//{netloc}{clean_path}")
+            else:
+                ref = url2pathname(clean_path)
+        except (OSError, ValueError):
+            return False
+        if not ref:
+            return False
+    ref = _strip_line_col_suffix(ref)
+
+    if is_file_uri and allow_external_file_uri:
+        try:
+            ext_path = Path(ref)
+            if not ext_path.is_absolute():
+                return False
+            resolved = ext_path.resolve()
+            return resolved.exists()
+        except OSError:
+            return False
 
     try:
         root_resolved = cwd.resolve()
@@ -275,10 +342,10 @@ def _resolve_repo_path_exists(raw_ref: str, cwd: Path, doc_dir: Path | None) -> 
         try:
             resolved = cand.resolve()
             resolved.relative_to(root_resolved)
+            if resolved.exists():
+                return True
         except (OSError, ValueError):
             continue
-        if resolved.exists():
-            return True
     return False
 
 
@@ -303,10 +370,11 @@ def check_doc_citations(
     if not cwd_path.is_dir():
         return None
 
-    cleaned = strip_fenced_code_blocks(text)
+    cleaned = strip_fenced_code_blocks(strip_thinking_blocks(text))
     sentinel = config.citation_sentinel
     if sentinel:
-        idx = cleaned.find(sentinel)
+        masked_for_sentinel = strip_inline_code_spans(cleaned)
+        idx = masked_for_sentinel.find(sentinel)
         if idx == -1:
             return None
         scope_text = cleaned[idx + len(sentinel) :]
@@ -320,25 +388,28 @@ def check_doc_citations(
             dp = cwd_path / dp
         doc_dir = dp.parent
 
+    allow_external = is_stop_event and config.allow_external_existing_file_uris
     missing: list[str] = []
     seen_refs: set[str] = set()
 
     # 1. Markdown links [label](path)
     for match in _MD_FILE_LINK_RE.finditer(scope_text):
         raw_target = match.group(1).strip()
-        lower = raw_target.lower()
         if (
             not raw_target
             or raw_target.startswith("#")
-            or lower.startswith(
-                ("http://", "https://", "mailto:", "tel:", "data:", "javascript:", "conversation://")
-            )
+            or _is_ignored_uri(raw_target, config.ignored_uri_schemes)
         ):
             continue
         if raw_target in seen_refs:
             continue
         seen_refs.add(raw_target)
-        if not _resolve_repo_path_exists(raw_target, cwd_path, doc_dir):
+        if not _resolve_repo_path_exists(
+            raw_target,
+            cwd_path,
+            doc_dir,
+            allow_external_file_uri=allow_external,
+        ):
             missing.append(raw_target)
 
     # 2. Backticked repo-relative paths (checked below sentinel, or across governed docs)
@@ -346,10 +417,18 @@ def check_doc_citations(
     if check_backticks:
         for match in _BACKTICK_TOKEN_RE.finditer(scope_text):
             token = match.group(1).strip()
-            if not _looks_like_repo_path(token) or token in seen_refs:
+            if (
+                not _looks_like_repo_path(token, ignored_schemes=config.ignored_uri_schemes)
+                or token in seen_refs
+            ):
                 continue
             seen_refs.add(token)
-            if not _resolve_repo_path_exists(token, cwd_path, doc_dir):
+            if not _resolve_repo_path_exists(
+                token,
+                cwd_path,
+                doc_dir,
+                allow_external_file_uri=allow_external,
+            ):
                 missing.append(token)
 
     if not missing:

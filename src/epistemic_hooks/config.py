@@ -12,7 +12,27 @@ from typing import Any
 
 VALID_PROVENANCE_MODES: frozenset[str] = frozenset({"advisory", "strict", "off"})
 
+VALID_STOP_SCAN_MODES: frozenset[str] = frozenset({"touched_only", "all_governed"})
+
 DEFAULT_FORBIDDEN_LOG_SUFFIXES: tuple[str, ...] = (".pkl", ".pickle", ".joblib", ".dill")
+
+DEFAULT_IGNORED_URI_SCHEMES: tuple[str, ...] = (
+    "http://",
+    "https://",
+    "mailto:",
+    "tel:",
+    "data:",
+    "javascript:",
+    "conversation://",
+    "sidecar://",
+    "customization://",
+    "command:",
+    "vscode:",
+    "vscode-insiders:",
+    "cursor:",
+    "antigravity:",
+    "jetbrains:",
+)
 
 DEFAULT_GOVERNED_DOC_GLOBS: tuple[str, ...] = (
     "docs/**/*.md",
@@ -62,8 +82,12 @@ _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
     {
         "provenance_mode",
         "governed_doc_globs",
+        "exclude_doc_globs",
         "check_doc_citations",
         "citation_sentinel",
+        "ignored_uri_schemes",
+        "allow_external_existing_file_uris",
+        "stop_scan_mode",
         "forbid_placeholder_times",
         "max_clock_skew_seconds",
         "transcript_scan_bytes",
@@ -193,8 +217,12 @@ class EpistemicConfig:
 
     provenance_mode: str = "advisory"
     governed_doc_globs: tuple[str, ...] = DEFAULT_GOVERNED_DOC_GLOBS
+    exclude_doc_globs: tuple[str, ...] = ()
     check_doc_citations: bool = True
     citation_sentinel: str = "<!-- epistemic_citations -->"
+    ignored_uri_schemes: tuple[str, ...] = DEFAULT_IGNORED_URI_SCHEMES
+    allow_external_existing_file_uris: bool = True
+    stop_scan_mode: str = "touched_only"
     forbid_placeholder_times: bool = True
     max_clock_skew_seconds: int = 300
     transcript_scan_bytes: int = 524288
@@ -305,12 +333,9 @@ def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
     return norm, not is_abs
 
 
-def matches_governed_doc(path_str: str, globs: Sequence[str], cwd: str = "") -> bool:
-    """Return True if path_str matches any configured governed_doc_globs entry."""
-    norm, is_rel = normalize_rel_path(path_str, cwd=cwd)
-    if not norm:
+def _matches_any_glob(norm: str, is_rel: bool, globs: Sequence[str]) -> bool:
+    if not globs:
         return False
-
     if is_rel:
         return any(glob_to_regex(g).match(norm) is not None for g in globs)
 
@@ -321,6 +346,23 @@ def matches_governed_doc(path_str: str, globs: Sequence[str], cwd: str = "") -> 
         if any(glob_to_regex(g).match(suffix) is not None for g in globs):
             return True
     return False
+
+
+def matches_governed_doc(
+    path_str: str,
+    globs: Sequence[str],
+    cwd: str = "",
+    *,
+    exclude_globs: Sequence[str] = (),
+) -> bool:
+    """Return True if path_str matches governed_doc_globs and not exclude_globs."""
+    norm, is_rel = normalize_rel_path(path_str, cwd=cwd)
+    if not norm:
+        return False
+
+    if exclude_globs and _matches_any_glob(norm, is_rel, exclude_globs):
+        return False
+    return _matches_any_glob(norm, is_rel, globs)
 
 
 def _resolve_git_worktree_roots(start_dir: Path) -> tuple[Path | None, Path | None]:
@@ -434,6 +476,29 @@ def _validate_string_list(
             warnings.append(f"{origin}: '{field_name}' contains non-string entry {item!r}")
             continue
         items.append(item)
+    return tuple(items)
+
+
+def _validate_scheme_list(
+    raw_list: Any,
+    field_name: str,
+    origin: str,
+    warnings: list[str],
+    fallback: tuple[str, ...],
+) -> tuple[str, ...]:
+    if not isinstance(raw_list, list):
+        warnings.append(f"{origin}: '{field_name}' must be a list of strings")
+        return fallback
+    items: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str) or not item.strip():
+            warnings.append(f"{origin}: '{field_name}' contains invalid scheme entry {item!r}")
+            continue
+        norm = item.strip().lower()
+        if norm not in seen:
+            seen.add(norm)
+            items.append(norm)
     return tuple(items)
 
 
@@ -672,6 +737,16 @@ def _merge_config_dict(
             base.governed_doc_globs,
         )
 
+    exclude_doc_globs = base.exclude_doc_globs
+    if "exclude_doc_globs" in data:
+        exclude_doc_globs = _validate_string_list(
+            data["exclude_doc_globs"],
+            "exclude_doc_globs",
+            origin,
+            warnings,
+            base.exclude_doc_globs,
+        )
+
     check_doc_citations = base.check_doc_citations
     if "check_doc_citations" in data:
         val = data["check_doc_citations"]
@@ -687,6 +762,35 @@ def _merge_config_dict(
             citation_sentinel = val
         else:
             warnings.append(f"{origin}: 'citation_sentinel' must be a string")
+
+    ignored_uri_schemes = base.ignored_uri_schemes
+    if "ignored_uri_schemes" in data:
+        ignored_uri_schemes = _validate_scheme_list(
+            data["ignored_uri_schemes"],
+            "ignored_uri_schemes",
+            origin,
+            warnings,
+            base.ignored_uri_schemes,
+        )
+
+    allow_external_existing_file_uris = base.allow_external_existing_file_uris
+    if "allow_external_existing_file_uris" in data:
+        val = data["allow_external_existing_file_uris"]
+        if isinstance(val, bool):
+            allow_external_existing_file_uris = val
+        else:
+            warnings.append(f"{origin}: 'allow_external_existing_file_uris' must be a boolean")
+
+    stop_scan_mode = base.stop_scan_mode
+    if "stop_scan_mode" in data:
+        raw_scan_mode = data["stop_scan_mode"]
+        if isinstance(raw_scan_mode, str) and raw_scan_mode.strip().lower() in VALID_STOP_SCAN_MODES:
+            stop_scan_mode = raw_scan_mode.strip().lower()
+        else:
+            warnings.append(
+                f"{origin}: invalid stop_scan_mode {raw_scan_mode!r}; expected one of "
+                f"{sorted(VALID_STOP_SCAN_MODES)}"
+            )
 
     forbid_placeholder_times = base.forbid_placeholder_times
     if "forbid_placeholder_times" in data:
@@ -831,8 +935,12 @@ def _merge_config_dict(
     return EpistemicConfig(
         provenance_mode=provenance_mode,
         governed_doc_globs=governed_doc_globs,
+        exclude_doc_globs=exclude_doc_globs,
         check_doc_citations=check_doc_citations,
         citation_sentinel=citation_sentinel,
+        ignored_uri_schemes=ignored_uri_schemes,
+        allow_external_existing_file_uris=allow_external_existing_file_uris,
+        stop_scan_mode=stop_scan_mode,
         forbid_placeholder_times=forbid_placeholder_times,
         max_clock_skew_seconds=max_clock_skew_seconds,
         transcript_scan_bytes=transcript_scan_bytes,
@@ -943,8 +1051,12 @@ def load_config(
         cfg = EpistemicConfig(
             provenance_mode=cfg.provenance_mode,
             governed_doc_globs=cfg.governed_doc_globs,
+            exclude_doc_globs=cfg.exclude_doc_globs,
             check_doc_citations=cfg.check_doc_citations,
             citation_sentinel=cfg.citation_sentinel,
+            ignored_uri_schemes=cfg.ignored_uri_schemes,
+            allow_external_existing_file_uris=cfg.allow_external_existing_file_uris,
+            stop_scan_mode=cfg.stop_scan_mode,
             forbid_placeholder_times=cfg.forbid_placeholder_times,
             max_clock_skew_seconds=cfg.max_clock_skew_seconds,
             transcript_scan_bytes=cfg.transcript_scan_bytes,
