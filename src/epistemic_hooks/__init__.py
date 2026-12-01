@@ -28,13 +28,16 @@ from .clock import (
 )
 from .config import (
     DEFAULT_ABSENCE_CLAIM_PATTERNS,
+    DEFAULT_FORBIDDEN_LOG_SUFFIXES,
     DEFAULT_GOVERNED_DOC_GLOBS,
     DEFAULT_QUERY_COMMAND_PATTERNS,
     DEFAULT_QUERY_TOOL_NAMES,
     DEFAULT_SOURCE_CITATION_PATTERNS,
     VALID_PROVENANCE_MODES,
+    CheckReportConfig,
     EnabledGuards,
     EpistemicConfig,
+    ReportConfig,
     compile_regex_tuple,
     glob_to_regex,
     load_config,
@@ -42,6 +45,7 @@ from .config import (
     normalize_rel_path,
 )
 from .prereg import (
+    VALID_CHECK_STATUSES,
     CheckResult,
     MarkdownSection,
     MarkdownTable,
@@ -72,6 +76,7 @@ from .transcript import (
     strip_code_spans,
     strip_fenced_code_blocks,
     strip_inline_code_spans,
+    strip_thinking_blocks,
 )
 
 __version__ = "0.1.0"
@@ -81,13 +86,16 @@ __all__ = [
     "CLAUDE_CODE_KEYS",
     "DECIMAL_FIGURE_RE",
     "DEFAULT_ABSENCE_CLAIM_PATTERNS",
+    "DEFAULT_FORBIDDEN_LOG_SUFFIXES",
     "DEFAULT_GOVERNED_DOC_GLOBS",
     "DEFAULT_QUERY_COMMAND_PATTERNS",
     "DEFAULT_QUERY_TOOL_NAMES",
     "DEFAULT_SOURCE_CITATION_PATTERNS",
     "EDIT_WRITE_TOOLS",
     "SHELL_COMMAND_TOOLS",
+    "VALID_CHECK_STATUSES",
     "VALID_PROVENANCE_MODES",
+    "CheckReportConfig",
     "CheckResult",
     "ClaimViolation",
     "ClockCitationViolation",
@@ -100,6 +108,7 @@ __all__ = [
     "NormalizedTurn",
     "ProvenanceResult",
     "ReportAudit",
+    "ReportConfig",
     "TranscriptSnapshot",
     "__version__",
     "audit_report",
@@ -133,6 +142,7 @@ __all__ = [
     "strip_code_spans",
     "strip_fenced_code_blocks",
     "strip_inline_code_spans",
+    "strip_thinking_blocks",
     "text_has_source_citation",
     "text_has_verbatim_quote",
     "turn_has_query_evidence",

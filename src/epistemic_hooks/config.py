@@ -12,6 +12,8 @@ from typing import Any
 
 VALID_PROVENANCE_MODES: frozenset[str] = frozenset({"advisory", "strict", "off"})
 
+DEFAULT_FORBIDDEN_LOG_SUFFIXES: tuple[str, ...] = (".pkl", ".pickle", ".joblib", ".dill")
+
 DEFAULT_GOVERNED_DOC_GLOBS: tuple[str, ...] = (
     "docs/**/*.md",
     "STATUS.md",
@@ -66,6 +68,8 @@ _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "max_clock_skew_seconds",
         "transcript_scan_bytes",
         "transcript_max_rows",
+        "strict_transcript",
+        "strict_reader",
         "query_command_patterns",
         "query_tool_names",
         "absence_claim_patterns",
@@ -74,6 +78,7 @@ _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "require_owner_quotes_on_attribution",
         "routes_ledger_heading",
         "enabled_guards",
+        "check_report",
     }
 )
 
@@ -86,6 +91,27 @@ _KNOWN_GUARD_KEYS: frozenset[str] = frozenset(
         "empirical_recall",
         "attribution_quotes",
         "unreachable_routes",
+    }
+)
+
+_KNOWN_CHECK_REPORT_KEYS: frozenset[str] = frozenset(
+    {
+        "strict_reader",
+        "require_provenance_sources",
+        "clock_skew_tolerance_seconds",
+        "forbidden_log_suffixes",
+        "allowed_log_suffixes",
+        "forbid_json_log_dumps",
+        "forbid_json_logs",
+        "min_budget_hours",
+        "min_iterations",
+        "mixed_research_mode",
+        "min_external_share",
+        "min_internal_share",
+        "min_external_sources",
+        "min_internal_sources",
+        "min_measured_grade_share",
+        "allow_unpaired_deltas",
     }
 )
 
@@ -115,6 +141,53 @@ class EnabledGuards:
 
 
 @dataclass(frozen=True)
+class ReportConfig:
+    """Configuration knobs for standalone check-report validation."""
+
+    strict_reader: bool = False
+    require_provenance_sources: bool = False
+    clock_skew_tolerance_seconds: int = 0
+    forbidden_log_suffixes: tuple[str, ...] = DEFAULT_FORBIDDEN_LOG_SUFFIXES
+    allowed_log_suffixes: tuple[str, ...] = ()
+    forbid_json_log_dumps: bool = False
+    min_budget_hours: float = 0.0
+    min_iterations: int = 0
+    mixed_research_mode: bool = False
+    min_external_share: float = 0.0
+    min_internal_share: float = 0.0
+    min_external_sources: int = 0
+    min_internal_sources: int = 0
+    min_measured_grade_share: float = 0.0
+    allow_unpaired_deltas: bool = False
+
+    @property
+    def forbid_json_logs(self) -> bool:
+        return self.forbid_json_log_dumps
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "strict_reader": self.strict_reader,
+            "require_provenance_sources": self.require_provenance_sources,
+            "clock_skew_tolerance_seconds": self.clock_skew_tolerance_seconds,
+            "forbidden_log_suffixes": list(self.forbidden_log_suffixes),
+            "allowed_log_suffixes": list(self.allowed_log_suffixes),
+            "forbid_json_log_dumps": self.forbid_json_log_dumps,
+            "min_budget_hours": self.min_budget_hours,
+            "min_iterations": self.min_iterations,
+            "mixed_research_mode": self.mixed_research_mode,
+            "min_external_share": self.min_external_share,
+            "min_internal_share": self.min_internal_share,
+            "min_external_sources": self.min_external_sources,
+            "min_internal_sources": self.min_internal_sources,
+            "min_measured_grade_share": self.min_measured_grade_share,
+            "allow_unpaired_deltas": self.allow_unpaired_deltas,
+        }
+
+
+CheckReportConfig = ReportConfig
+
+
+@dataclass(frozen=True)
 class EpistemicConfig:
     """Immutable merged configuration for epistemic-hooks."""
 
@@ -126,6 +199,8 @@ class EpistemicConfig:
     max_clock_skew_seconds: int = 300
     transcript_scan_bytes: int = 524288
     transcript_max_rows: int = 4000
+    strict_transcript: bool = False
+    strict_reader: bool = False
     query_command_patterns: tuple[str, ...] = DEFAULT_QUERY_COMMAND_PATTERNS
     query_tool_names: tuple[str, ...] = DEFAULT_QUERY_TOOL_NAMES
     absence_claim_patterns: tuple[str, ...] = DEFAULT_ABSENCE_CLAIM_PATTERNS
@@ -134,6 +209,7 @@ class EpistemicConfig:
     require_owner_quotes_on_attribution: bool = True
     routes_ledger_heading: str = ""
     enabled_guards: EnabledGuards = EnabledGuards()
+    check_report: ReportConfig = ReportConfig()
     source: str = "defaults"
     sources: tuple[str, ...] = ("defaults",)
     config_warnings: tuple[str, ...] = ()
@@ -361,6 +437,210 @@ def _validate_string_list(
     return tuple(items)
 
 
+def _validate_suffix_list(
+    raw_list: Any,
+    field_name: str,
+    origin: str,
+    warnings: list[str],
+    fallback: tuple[str, ...],
+) -> tuple[str, ...]:
+    if not isinstance(raw_list, list):
+        warnings.append(f"{origin}: '{field_name}' must be a list of suffix strings")
+        return fallback
+    items: list[str] = []
+    seen: set[str] = set()
+    for item in raw_list:
+        if not isinstance(item, str) or not item.strip():
+            warnings.append(f"{origin}: '{field_name}' contains invalid suffix entry {item!r}")
+            continue
+        norm = item.strip().lower()
+        if not norm.startswith("."):
+            norm = "." + norm
+        if norm not in seen:
+            seen.add(norm)
+            items.append(norm)
+    return tuple(items)
+
+
+def _merge_check_report_config(
+    base: ReportConfig,
+    raw_cr: Any,
+    origin: str,
+    warnings: list[str],
+) -> ReportConfig:
+    if not isinstance(raw_cr, Mapping):
+        warnings.append(f"{origin}: 'check_report' must be a JSON object")
+        return base
+
+    for key in raw_cr:
+        if key not in _KNOWN_CHECK_REPORT_KEYS:
+            warnings.append(f"{origin}: unknown check_report key '{key}'")
+
+    strict_reader = base.strict_reader
+    if "strict_reader" in raw_cr:
+        val = raw_cr["strict_reader"]
+        if isinstance(val, bool):
+            strict_reader = val
+        else:
+            warnings.append(f"{origin}: check_report.strict_reader must be a boolean")
+
+    require_provenance_sources = base.require_provenance_sources
+    if "require_provenance_sources" in raw_cr:
+        val = raw_cr["require_provenance_sources"]
+        if isinstance(val, bool):
+            require_provenance_sources = val
+        else:
+            warnings.append(f"{origin}: check_report.require_provenance_sources must be a boolean")
+
+    clock_skew_tolerance_seconds = base.clock_skew_tolerance_seconds
+    if "clock_skew_tolerance_seconds" in raw_cr:
+        val = raw_cr["clock_skew_tolerance_seconds"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            clock_skew_tolerance_seconds = val
+        else:
+            warnings.append(
+                f"{origin}: check_report.clock_skew_tolerance_seconds must be a non-negative integer"
+            )
+
+    forbidden_log_suffixes = base.forbidden_log_suffixes
+    if "forbidden_log_suffixes" in raw_cr:
+        forbidden_log_suffixes = _validate_suffix_list(
+            raw_cr["forbidden_log_suffixes"],
+            "check_report.forbidden_log_suffixes",
+            origin,
+            warnings,
+            base.forbidden_log_suffixes,
+        )
+
+    allowed_log_suffixes = base.allowed_log_suffixes
+    if "allowed_log_suffixes" in raw_cr:
+        allowed_log_suffixes = _validate_suffix_list(
+            raw_cr["allowed_log_suffixes"],
+            "check_report.allowed_log_suffixes",
+            origin,
+            warnings,
+            base.allowed_log_suffixes,
+        )
+
+    forbid_json_log_dumps = base.forbid_json_log_dumps
+    if "forbid_json_logs" in raw_cr:
+        val = raw_cr["forbid_json_logs"]
+        if isinstance(val, bool):
+            forbid_json_log_dumps = val
+        else:
+            warnings.append(f"{origin}: check_report.forbid_json_logs must be a boolean")
+    if "forbid_json_log_dumps" in raw_cr:
+        val = raw_cr["forbid_json_log_dumps"]
+        if isinstance(val, bool):
+            forbid_json_log_dumps = val
+        else:
+            warnings.append(f"{origin}: check_report.forbid_json_log_dumps must be a boolean")
+
+    min_budget_hours = base.min_budget_hours
+    if "min_budget_hours" in raw_cr:
+        val = raw_cr["min_budget_hours"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) >= 0.0:
+            min_budget_hours = float(val)
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_budget_hours must be a non-negative number"
+            )
+
+    min_iterations = base.min_iterations
+    if "min_iterations" in raw_cr:
+        val = raw_cr["min_iterations"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            min_iterations = val
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_iterations must be a non-negative integer"
+            )
+
+    mixed_research_mode = base.mixed_research_mode
+    if "mixed_research_mode" in raw_cr:
+        val = raw_cr["mixed_research_mode"]
+        if isinstance(val, bool):
+            mixed_research_mode = val
+        else:
+            warnings.append(f"{origin}: check_report.mixed_research_mode must be a boolean")
+
+    min_external_share = base.min_external_share
+    if "min_external_share" in raw_cr:
+        val = raw_cr["min_external_share"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 <= float(val) <= 1.0:
+            min_external_share = float(val)
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_external_share must be a number in [0.0, 1.0]"
+            )
+
+    min_internal_share = base.min_internal_share
+    if "min_internal_share" in raw_cr:
+        val = raw_cr["min_internal_share"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 <= float(val) <= 1.0:
+            min_internal_share = float(val)
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_internal_share must be a number in [0.0, 1.0]"
+            )
+
+    min_external_sources = base.min_external_sources
+    if "min_external_sources" in raw_cr:
+        val = raw_cr["min_external_sources"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            min_external_sources = val
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_external_sources must be a non-negative integer"
+            )
+
+    min_internal_sources = base.min_internal_sources
+    if "min_internal_sources" in raw_cr:
+        val = raw_cr["min_internal_sources"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            min_internal_sources = val
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_internal_sources must be a non-negative integer"
+            )
+
+    min_measured_grade_share = base.min_measured_grade_share
+    if "min_measured_grade_share" in raw_cr:
+        val = raw_cr["min_measured_grade_share"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 <= float(val) <= 1.0:
+            min_measured_grade_share = float(val)
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_measured_grade_share must be a number in [0.0, 1.0]"
+            )
+
+    allow_unpaired_deltas = base.allow_unpaired_deltas
+    if "allow_unpaired_deltas" in raw_cr:
+        val = raw_cr["allow_unpaired_deltas"]
+        if isinstance(val, bool):
+            allow_unpaired_deltas = val
+        else:
+            warnings.append(f"{origin}: check_report.allow_unpaired_deltas must be a boolean")
+
+    return ReportConfig(
+        strict_reader=strict_reader,
+        require_provenance_sources=require_provenance_sources,
+        clock_skew_tolerance_seconds=clock_skew_tolerance_seconds,
+        forbidden_log_suffixes=forbidden_log_suffixes,
+        allowed_log_suffixes=allowed_log_suffixes,
+        forbid_json_log_dumps=forbid_json_log_dumps,
+        min_budget_hours=min_budget_hours,
+        min_iterations=min_iterations,
+        mixed_research_mode=mixed_research_mode,
+        min_external_share=min_external_share,
+        min_internal_share=min_internal_share,
+        min_external_sources=min_external_sources,
+        min_internal_sources=min_internal_sources,
+        min_measured_grade_share=min_measured_grade_share,
+        allow_unpaired_deltas=allow_unpaired_deltas,
+    )
+
+
 def _merge_config_dict(
     base: EpistemicConfig,
     data: Mapping[str, Any],
@@ -439,6 +719,22 @@ def _merge_config_dict(
             transcript_max_rows = val
         else:
             warnings.append(f"{origin}: 'transcript_max_rows' must be an integer >= 1")
+
+    strict_transcript = base.strict_transcript
+    if "strict_transcript" in data:
+        val = data["strict_transcript"]
+        if isinstance(val, bool):
+            strict_transcript = val
+        else:
+            warnings.append(f"{origin}: 'strict_transcript' must be a boolean")
+
+    strict_reader = base.strict_reader
+    if "strict_reader" in data:
+        val = data["strict_reader"]
+        if isinstance(val, bool):
+            strict_reader = val
+        else:
+            warnings.append(f"{origin}: 'strict_reader' must be a boolean")
 
     query_command_patterns = base.query_command_patterns
     if "query_command_patterns" in data:
@@ -523,6 +819,15 @@ def _merge_config_dict(
         else:
             warnings.append(f"{origin}: 'enabled_guards' must be a JSON object")
 
+    check_report = base.check_report
+    if "check_report" in data:
+        check_report = _merge_check_report_config(
+            base.check_report,
+            data["check_report"],
+            origin,
+            warnings,
+        )
+
     return EpistemicConfig(
         provenance_mode=provenance_mode,
         governed_doc_globs=governed_doc_globs,
@@ -532,6 +837,8 @@ def _merge_config_dict(
         max_clock_skew_seconds=max_clock_skew_seconds,
         transcript_scan_bytes=transcript_scan_bytes,
         transcript_max_rows=transcript_max_rows,
+        strict_transcript=strict_transcript,
+        strict_reader=strict_reader,
         query_command_patterns=query_command_patterns,
         query_tool_names=query_tool_names,
         absence_claim_patterns=absence_claim_patterns,
@@ -540,6 +847,7 @@ def _merge_config_dict(
         require_owner_quotes_on_attribution=require_owner_quotes_on_attribution,
         routes_ledger_heading=routes_ledger_heading,
         enabled_guards=enabled_guards,
+        check_report=check_report,
         source=origin,
         sources=(*base.sources, origin),
         config_warnings=tuple(warnings),
@@ -641,6 +949,8 @@ def load_config(
             max_clock_skew_seconds=cfg.max_clock_skew_seconds,
             transcript_scan_bytes=cfg.transcript_scan_bytes,
             transcript_max_rows=cfg.transcript_max_rows,
+            strict_transcript=cfg.strict_transcript,
+            strict_reader=cfg.strict_reader,
             query_command_patterns=cfg.query_command_patterns,
             query_tool_names=cfg.query_tool_names,
             absence_claim_patterns=cfg.absence_claim_patterns,
@@ -649,6 +959,7 @@ def load_config(
             require_owner_quotes_on_attribution=cfg.require_owner_quotes_on_attribution,
             routes_ledger_heading=cfg.routes_ledger_heading,
             enabled_guards=cfg.enabled_guards,
+            check_report=cfg.check_report,
             source=cfg.source,
             sources=cfg.sources,
             config_warnings=tuple(warnings),

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import HookDecision, decide, evaluate_payload, fail_open_response
+from .config import EpistemicConfig, _load_json_layer
 from .prereg import audit_report, format_report_audit
 
 
@@ -168,6 +169,12 @@ def _run_check_report(argv: list[str]) -> int:
     parser.add_argument("--logs", required=True, help="Directory containing output logs/artifacts.")
     parser.add_argument("--root", default="", help="Optional Git repository root directory.")
     parser.add_argument("--manifest", default="", help="Optional TOML preregistration manifest.")
+    parser.add_argument("--config", default="", help="Optional path to an epistemic.json config file.")
+    parser.add_argument(
+        "--strict-reader",
+        action="store_true",
+        help="Treat any needs_reader check verdict as an audit failure (exit 1).",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -175,6 +182,7 @@ def _run_check_report(argv: list[str]) -> int:
     report_path = Path(args.report)
     logs_dir = Path(args.logs)
     manifest_path = Path(args.manifest) if args.manifest else None
+    config_path = Path(args.config) if args.config else None
     repo_root = Path(args.root) if args.root else None
 
     if not brief_path.is_file():
@@ -189,9 +197,22 @@ def _run_check_report(argv: list[str]) -> int:
     if manifest_path is not None and not manifest_path.is_file():
         print(f"Error: manifest file not found: {args.manifest}", file=sys.stderr)
         return 2
+    if config_path is not None and not config_path.is_file():
+        print(f"Error: config file not found: {args.config}", file=sys.stderr)
+        return 2
     if repo_root is not None and not repo_root.is_dir():
         print(f"Error: root directory not found: {args.root}", file=sys.stderr)
         return 2
+
+    loaded_cfg: EpistemicConfig | None = None
+    if config_path is not None:
+        warnings: list[str] = []
+        loaded_cfg = _load_json_layer(
+            EpistemicConfig.default(),
+            config_path,
+            warnings,
+            require_exists=True,
+        )
 
     audit = audit_report(
         brief_path=brief_path,
@@ -199,6 +220,8 @@ def _run_check_report(argv: list[str]) -> int:
         logs_dir=logs_dir,
         repo_root=repo_root,
         manifest_path=manifest_path,
+        config=loaded_cfg,
+        strict_reader=True if args.strict_reader else None,
     )
     if args.as_json:
         print(json.dumps(audit.to_dict(), indent=2))

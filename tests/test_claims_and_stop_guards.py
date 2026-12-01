@@ -306,6 +306,171 @@ class TestClaimsAndStopGuards(unittest.TestCase):
         )
         self.assertEqual(resp, {})
 
+    def test_thinking_blocks_excluded_from_stop_claims_clock_and_citations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            agy_tr = write_jsonl(
+                Path(tmp) / "agy_think.jsonl",
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Review results."},
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "content": [
+                            {"type": "thought", "text": "There is no data in the table."},
+                            {"type": "reasoning", "text": "The owner said to stop at 14:2x."},
+                            {
+                                "type": "text",
+                                "text": (
+                                    "<thinking>No data in the table; finished at 14:2x; "
+                                    "<!-- epistemic_citations --> [ghost](src/ghost.py)</thinking>"
+                                    "Analysis completed cleanly."
+                                ),
+                            },
+                        ],
+                        "reasoning_content": "Unobservable metric in reasoning_content.",
+                    },
+                ],
+            )
+            cc_tr = write_jsonl(
+                Path(tmp) / "cc_think.jsonl",
+                [
+                    {"role": "user", "content": "Review results."},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "thinking", "text": "There is no data in the logs."},
+                            {"type": "reasoning", "text": "The owner requested an urgent change."},
+                            {
+                                "type": "text",
+                                "text": "<antml:thinking>No data in the table at 09:xx.</antml:thinking>All checks passed.",
+                            },
+                        ],
+                    },
+                ],
+            )
+            cfg = EpistemicConfig(routes_ledger_heading="## Verified Routes")
+
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "Stop",
+                        "workspacePaths": [str(ws)],
+                        "transcriptPath": str(agy_tr),
+                        "continuationActive": False,
+                        "lastAssistantMessage": (
+                            "<redacted_thinking>endpoint is unreachable at 12:3x</redacted_thinking>"
+                            "Analysis completed cleanly."
+                        ),
+                    },
+                    cfg,
+                ),
+                {"decision": "allow"},
+            )
+            self.assertEqual(
+                decide(
+                    {
+                        "hook_event_name": "Stop",
+                        "cwd": str(ws),
+                        "transcript_path": str(cc_tr),
+                        "stop_hook_active": False,
+                        "last_assistant_message": "<thought>There is no data in the logs.</thought>All checks passed.",
+                    },
+                    cfg,
+                ),
+                {},
+            )
+
+            # Thinking block containing an inner fenced code block plus an unqueried absence claim
+            nested_thinking_msg = (
+                "<thinking>\n"
+                "Checking snippet:\n"
+                "```python\n"
+                "x = 1\n"
+                "```\n"
+                "There is no data in the table.\n"
+                "</thinking>\n"
+                "All checks passed."
+            )
+            self.assertEqual(
+                decide(
+                    {
+                        "hook_event_name": "Stop",
+                        "cwd": str(ws),
+                        "stop_hook_active": False,
+                        "last_assistant_message": nested_thinking_msg,
+                    },
+                    cfg,
+                ),
+                {},
+            )
+            self.assertEqual(
+                decide(
+                    {
+                        "hookEventName": "Stop",
+                        "workspacePaths": [str(ws)],
+                        "continuationActive": False,
+                        "lastAssistantMessage": nested_thinking_msg,
+                    },
+                    cfg,
+                ),
+                {"decision": "allow"},
+            )
+
+    def test_inline_backticks_cannot_spoof_verbatim_attribution_quote(self) -> None:
+        cfg = EpistemicConfig(require_owner_quotes_on_attribution=True)
+        msg = 'The owner explicitly asked to set `"disable automatic retries on timeout"`.'
+        dec = evaluate_payload(
+            {
+                "hook_event_name": "Stop",
+                "stop_hook_active": False,
+                "last_assistant_message": msg,
+            },
+            cfg,
+        )
+        self.assertEqual(dec.action, "block")
+        self.assertIn("claims.unquoted_attribution", dec.rule_ids)
+
+    def test_governed_doc_shell_write_does_not_count_as_query_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tr = write_jsonl(
+                Path(tmp) / "shell_write_only.jsonl",
+                [
+                    {"role": "user", "content": "Check metrics.parquet and update STATUS.md."},
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "name": "Bash",
+                                "input": {
+                                    "command": 'echo "metrics.parquet had no data" >> STATUS.md'
+                                },
+                            }
+                        ],
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {"type": "text", "text": "There is no data in the table for eu-west."}
+                        ],
+                    },
+                ],
+            )
+            cfg = EpistemicConfig.default()
+            dec = evaluate_payload(
+                {
+                    "hook_event_name": "Stop",
+                    "transcript_path": str(tr),
+                    "stop_hook_active": False,
+                    "last_assistant_message": "There is no data in the table for eu-west.",
+                },
+                cfg,
+            )
+            self.assertEqual(dec.action, "block")
+            self.assertIn("claims.unqueried_absence", dec.rule_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

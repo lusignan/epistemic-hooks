@@ -1,12 +1,18 @@
 """Four Stop / SubagentStop epistemic claim verification guards."""
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
 from .config import EpistemicConfig, compile_regex_tuple
-from .provenance import EDIT_WRITE_TOOLS
-from .transcript import TranscriptSnapshot, strip_fenced_code_blocks, strip_inline_code_spans
+from .provenance import EDIT_WRITE_TOOLS, SHELL_COMMAND_TOOLS, extract_write_intents
+from .transcript import (
+    TranscriptSnapshot,
+    strip_fenced_code_blocks,
+    strip_inline_code_spans,
+    strip_thinking_blocks,
+)
 
 _ATTRIBUTION_CLAIM_RE = re.compile(
     r"\b(?:"
@@ -49,6 +55,24 @@ class ClaimViolation:
     matched_text: str = ""
 
 
+def _is_governed_shell_write(
+    tool_name: str,
+    serialized_args: str,
+    config: EpistemicConfig,
+) -> bool:
+    short_name = tool_name.split(":")[-1].split(".")[-1]
+    effective_name = tool_name if tool_name in SHELL_COMMAND_TOOLS else short_name
+    if effective_name not in SHELL_COMMAND_TOOLS or not serialized_args:
+        return False
+    args_dict: dict[str, object]
+    try:
+        parsed = json.loads(serialized_args)
+        args_dict = parsed if isinstance(parsed, dict) else {"command": serialized_args}
+    except ValueError:
+        args_dict = {"command": serialized_args}
+    return bool(extract_write_intents(effective_name, args_dict, config))
+
+
 def turn_has_query_evidence(
     snapshot: TranscriptSnapshot,
     config: EpistemicConfig,
@@ -61,9 +85,11 @@ def turn_has_query_evidence(
     cmd_patterns = compile_regex_tuple(config.query_command_patterns, re.IGNORECASE)
 
     for tool_name, serialized_args in snapshot.current_turn_tool_calls:
-        if tool_name in EDIT_WRITE_TOOLS:
-            continue
         short_name = tool_name.split(":")[-1].split(".")[-1]
+        if tool_name in EDIT_WRITE_TOOLS or short_name in EDIT_WRITE_TOOLS:
+            continue
+        if _is_governed_shell_write(tool_name, serialized_args, config):
+            continue
         if tool_name in query_tools or short_name in query_tools:
             return True
         if serialized_args and any(rx.search(serialized_args) for rx in cmd_patterns):
@@ -80,9 +106,9 @@ def text_has_source_citation(
     return any(rx.search(fenced_stripped_text) for rx in citation_patterns)
 
 
-def text_has_verbatim_quote(fenced_stripped_text: str, min_chars: int = 12) -> bool:
+def text_has_verbatim_quote(prose_text: str, min_chars: int = 12) -> bool:
     """Return True if text contains a verbatim straight or curly quote of >= min_chars."""
-    for match in _VERBATIM_QUOTE_RE.finditer(fenced_stripped_text):
+    for match in _VERBATIM_QUOTE_RE.finditer(prose_text):
         inner = match.group(1) if match.group(1) is not None else (match.group(2) or "")
         if len(inner.strip()) >= min_chars:
             return True
@@ -97,10 +123,10 @@ def evaluate_stop_claims(
     turn_flags: frozenset[str] = frozenset(),
 ) -> tuple[ClaimViolation, ...]:
     """Evaluate all four Stop / SubagentStop epistemic claim guards."""
-    if not assistant_text.strip():
+    fenced_stripped = strip_thinking_blocks(strip_fenced_code_blocks(assistant_text))
+    if not fenced_stripped.strip():
         return ()
 
-    fenced_stripped = strip_fenced_code_blocks(assistant_text)
     prose_text = strip_inline_code_spans(fenced_stripped)
     allow_unqueried = "allow-unqueried" in turn_flags
     has_query: bool | None = None
@@ -167,7 +193,7 @@ def evaluate_stop_claims(
         and config.require_owner_quotes_on_attribution
     ):
         attr_match = _ATTRIBUTION_CLAIM_RE.search(prose_text)
-        if attr_match is not None and not text_has_verbatim_quote(fenced_stripped, min_chars=12):
+        if attr_match is not None and not text_has_verbatim_quote(prose_text, min_chars=12):
             violations.append(
                 ClaimViolation(
                     rule_id="claims.unquoted_attribution",

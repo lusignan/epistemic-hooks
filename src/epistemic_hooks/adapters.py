@@ -18,7 +18,13 @@ from .clock import (
 )
 from .config import EpistemicConfig, load_config, matches_governed_doc
 from .provenance import check_numeric_provenance, extract_write_intents
-from .transcript import TranscriptSnapshot, read_transcript, strip_code_spans
+from .transcript import (
+    TranscriptSnapshot,
+    read_transcript,
+    strip_code_spans,
+    strip_fenced_code_blocks,
+    strip_thinking_blocks,
+)
 
 _STOP_SKIP_DIRS: frozenset[str] = frozenset(
     {
@@ -329,6 +335,7 @@ def evaluate_payload(
 
     if event in ("Stop", "SubagentStop"):
         return _evaluate_stop(
+            payload=payload,
             harness=harness,
             event=event,
             conf=conf,
@@ -349,6 +356,31 @@ def evaluate_payload(
         config_warnings=conf.config_warnings,
         turn_flags=tuple(sorted(payload_flags)),
     )
+
+
+def _transcript_unreadable_detail(
+    payload: Mapping[str, Any],
+    harness: str,
+    event: str,
+    transcript_path: str,
+    snapshot: TranscriptSnapshot,
+) -> str:
+    if not transcript_path:
+        if event == "SubagentStop":
+            key_name = (
+                "agent_transcript_path"
+                if harness == "claude-code"
+                else "agentTranscriptPath"
+            )
+        else:
+            key_name = "transcript_path" if harness == "claude-code" else "transcriptPath"
+        return (
+            f"Missing {key_name} for {event} while strict_transcript is enabled "
+            f"(payload keys: {len(payload)})."
+        )
+    if snapshot.unreadable_reason:
+        return snapshot.unreadable_reason
+    return ""
 
 
 def _evaluate_pre_tool_use(
@@ -406,6 +438,18 @@ def _evaluate_pre_tool_use(
     advise_rules: list[str] = []
     advise_reasons: list[str] = []
     allow_derived = "allow-derived-figures" in turn_flags
+
+    if conf.strict_transcript:
+        unreadable_detail = _transcript_unreadable_detail(
+            payload, harness, event, transcript_path, snapshot
+        )
+        if unreadable_detail:
+            if conf.provenance_mode == "strict":
+                deny_rules.append("epistemic.transcript_unreadable")
+                deny_reasons.append(unreadable_detail)
+            else:
+                advise_rules.append("epistemic.transcript_unreadable")
+                advise_reasons.append(unreadable_detail)
 
     for intent in intents:
         future_vio = check_future_timestamps(intent.added_text, conf, now=now)
@@ -514,6 +558,7 @@ def _iter_governed_docs_on_disk(cwd: str, conf: EpistemicConfig) -> list[tuple[s
 
 def _evaluate_stop(
     *,
+    payload: Mapping[str, Any],
     harness: str,
     event: str,
     conf: EpistemicConfig,
@@ -542,9 +587,19 @@ def _evaluate_stop(
             turn_flags=tuple(sorted(turn_flags)),
         )
 
-    combined_assistant = "\n\n".join(snapshot.current_turn_assistant_texts)
+    combined_assistant = strip_thinking_blocks(
+        strip_fenced_code_blocks("\n\n".join(snapshot.current_turn_assistant_texts))
+    )
     rule_ids: list[str] = []
     reasons: list[str] = []
+
+    if conf.strict_transcript:
+        unreadable_detail = _transcript_unreadable_detail(
+            payload, harness, event, transcript_path, snapshot
+        )
+        if unreadable_detail:
+            rule_ids.append("epistemic.transcript_unreadable")
+            reasons.append(unreadable_detail)
 
     if combined_assistant.strip():
         claim_violations = evaluate_stop_claims(

@@ -10,14 +10,14 @@ This document specifies the internal architecture of `epistemic-hooks`: its mult
 
 | Module | Layer | Responsibility |
 |---|---|---|
-| `config.py` | Layer 0 | Immutable `EpistemicConfig` and `EnabledGuards`, Python 3.9-safe `glob_to_regex` (`**/` -> `(?:.+/)?`), regex compilation cache, 5-layer JSON merge with git-worktree `.git`-file main-repo inheritance, and non-crashing `config_warnings` diagnostics. |
-| `transcript.py` | Layer 1 | Fast binary tail-seek JSONL reader with an 8-entry LRU cache keyed on `(path, mtime_ns, size, full_mtime_ns, full_size, scan_bytes, max_rows)`, Antigravity `truncated_fields` step-index hydration from sibling `transcript_full.jsonl`, Claude Code `tool_result`-aware user turn boundaries, Antigravity background-task boundary filtering, and line-preserving Markdown code-span strippers. |
-| `provenance.py` | Layer 2 | Extracts governed-document write intents across Claude Code (`Edit`, `MultiEdit`, `Write`, `Bash`) and Antigravity (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `run_command`, `execute_command`), filters non-empirical numbers (fenced code blocks, ISO dates, semver, git ranges, section headings, pre-existing file figures), and verifies newly added decimal figures against `TranscriptSnapshot.evidence_blobs`. |
+| `config.py` | Layer 0 | Immutable `EpistemicConfig`, `EnabledGuards`, and `CheckReportConfig` (with `strict_transcript` and 14 `check_report` policy knobs), Python 3.9-safe `glob_to_regex` (`**/` -> `(?:.+/)?`), regex compilation cache, 5-layer JSON merge with git-worktree `.git`-file main-repo inheritance, and non-crashing `config_warnings` diagnostics. |
+| `transcript.py` | Layer 1 | Fast binary tail-seek JSONL reader with an 8-entry LRU cache keyed on `(path, mtime_ns, size, full_mtime_ns, full_size, scan_bytes, max_rows)`, unreadable-transcript state (`unreadable`, `read_error`), Antigravity `truncated_fields` step-index hydration from sibling `transcript_full.jsonl`, Claude Code `tool_result`-aware user turn boundaries, Antigravity background-task boundary filtering, and line-preserving code-span and thinking-block strippers (`strip_thinking_blocks`). |
+| `provenance.py` | Layer 2 | Extracts governed-document write intents across Claude Code (`Edit`, `MultiEdit`, `Write`, `Bash`) and Antigravity (`edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `run_command`, `execute_command`), including `Append=True`, multi-occurrence replacements, and hardened shell writers (`>`, `>|`, `>>`, `tee`, `sed -i`, `perl -i`, `python -c`, `cp`/`mv`); filters non-empirical numbers (thinking blocks, code fences, inline backticks, ISO dates, semver, git ranges, section headings, pre-existing file figures), and verifies newly added decimal figures against `TranscriptSnapshot.evidence_blobs`. |
 | `clock.py` | Layer 2 | Python 3.9-safe regex ISO-8601 parser (`parse_iso_timestamp`), `clock.future_timestamp` skew detector with explicit horizon-key exemptions, `clock.placeholder_timestamp` detector (`14:2x`, `09:xx`), and `citations.missing_path` workspace-contained file link/backtick verifier. |
-| `claims.py` | Layer 2 | Four `Stop` / `SubagentStop` claim guards (`claims.unqueried_absence`, `claims.unqueried_recall`, `claims.unquoted_attribution`, `claims.unreachable_without_routes`) separating code-span-stripped prose matching from fenced-stripped citation and quote validation. |
-| `prereg.py` | Layer 2 | Standalone `check-report` auditor with Python 3.9+ TOML subset fallback (`load_toml_text`), fenced-code-aware Markdown section and GFM table parsers, and 7 checks (`answer_first`, `evidence_grades`, `baseline_reproduced`, `git_preregistration_order`, `paired_deltas_and_intervals`, `cited_artifacts_exist`, `path_containment`). |
-| `adapters.py` | Layer 3 | Constant-time harness detection (`detect_harness`), turn escape-hatch parser (`[bypass-epistemic]`, `[allow-derived-figures]`, `[allow-unqueried]`), unconditional loop-breakers (`continuationActive`, `stop_hook_active`), strict `SubagentStop` `agent_transcript_path` isolation, multi-guard violation merging, and fail-open wire serialization. |
-| `cli.py` / `__main__.py` | Layer 4 | Default `stdin` -> `stdout` hook dispatcher (lazy `argparse` import to keep cold hook startup lean), `--explain [--harness] [--event] [--payload-file] [--cwd] [--pretty]`, and `check-report` subcommand. |
+| `claims.py` | Layer 2 | Four `Stop` / `SubagentStop` claim guards (`claims.unqueried_absence`, `claims.unqueried_recall`, `claims.unquoted_attribution`, `claims.unreachable_without_routes`) excluding thinking blocks, fenced code, inline backticks (including quote spoof protection), and governed-doc shell writes from query evidence. |
+| `prereg.py` | Layer 2 | Standalone `check-report` auditor with Python 3.9+ TOML subset fallback (`load_toml_text`), fenced-code-aware Markdown section and GFM table parsers, triaged `pass` / `fail` / `needs_reader` verdicts with `--strict-reader`, and 12 checks (`answer_first`, `evidence_grades`, `baseline_reproduced`, `git_preregistration_order`, `paired_deltas_and_intervals`, `cited_artifacts_exist`, `path_containment`, `provenance_sources`, `log_storage_hygiene`, `early_stop_justification`, `evidence_mix_balance`, `paired_quantities_in_deltas`). |
+| `adapters.py` | Layer 3 | Constant-time harness detection (`detect_harness`), turn escape-hatch parser (`[bypass-epistemic]`, `[allow-derived-figures]`, `[allow-unqueried]`), unconditional loop-breakers (`continuationActive`, `stop_hook_active`), strict `SubagentStop` `agent_transcript_path` isolation, `strict_transcript` fail-closed/advisory enforcement (`epistemic.transcript_unreadable`), multi-guard violation merging, and fail-open wire serialization. |
+| `cli.py` / `__main__.py` | Layer 4 | Default `stdin` -> `stdout` hook dispatcher (lazy `argparse` import to keep cold hook startup lean), `--explain [--harness] [--event] [--payload-file] [--cwd] [--pretty]`, and `check-report [--strict-reader] [--json]` subcommand. |
 
 The executable hook shim [`hooks/epistemic_guard.py`](../hooks/epistemic_guard.py) prepends `src/` to `sys.path`, re-exports the public API, and invokes `cli.main()`.
 
@@ -105,12 +105,13 @@ sequenceDiagram
 
 ## 5. Git-Preregistered Report Auditor (`prereg.py`)
 
-`epistemic-hooks check-report` parses Markdown headings and GFM tables with a fence-aware scanner (so `#` comments and `|` pipes inside fenced code blocks never distort structure) and executes 7 independent checks:
+`epistemic-hooks check-report` parses Markdown headings and GFM tables with a fence-aware scanner (so `#` comments and `|` pipes inside fenced code blocks never distort structure) and executes 12 independent triaged checks returning `pass`, `fail`, or `needs_reader` (with `--strict-reader` promoting `needs_reader` to exit `1`):
 
-- `git_preregistration_order` queries `git log --diff-filter=A --follow --format=%H:%ct` for registration files (`registration*`, `hypothes*`, `prereg*`) and output artifacts, then verifies strict topological precedence via `git merge-base --is-ancestor`:
-  - Registration commit strict ancestor of output commit -> `PASS`.
-  - Output commit strict ancestor of registration commit (post-hoc registration) -> `FAIL`.
-  - Exact same first commit SHA -> `NEEDS_REVIEW`.
+- `git_preregistration_order` queries `git log --diff-filter=A --follow --format=%H:%ct` and latest commit metadata for registration files (`registration*`, `hypothes*`, `prereg*`) and output artifacts, verifying strict topological precedence via `git merge-base --is-ancestor`:
+  - Registration first and latest commits strict ancestors of output commit -> `pass`.
+  - Exact same first and latest commit SHA -> `needs_reader`.
+  - Post-hoc registration commit or post-hoc edit after output commit (including edits after a same-commit introduction) -> `fail`.
+- `provenance_sources`, `log_storage_hygiene`, `early_stop_justification`, `evidence_mix_balance`, and `paired_quantities_in_deltas` extend the core 7 checks to audit run commands/SHAs/timestamp monotonicity, log suffix and non-empty storage hygiene, closing early-stop rationales against declared compute floors and open questions, external/internal evidence mix balances, and row-level paired baseline/candidate quantities in delta tables.
 - `path_containment` inspects `git diff-tree --no-commit-id --name-only -r --root <sha>` across every commit touching experiment files to verify zero writes leaked outside declared brief, report, logs, or manifest-approved directories.
 - On Python 3.9 and 3.10 where stdlib `tomllib` is absent, `load_toml_text()` seamlessly falls back to `parse_toml_subset()`.
 
@@ -118,15 +119,15 @@ sequenceDiagram
 
 ## 6. Measured Latency Profile (`benchmarks/bench_epistemic.py`)
 
-Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond latencies (`0.034 ms` p50 non-governed source edit passthrough; `0.215 ms` p50 Claude Code unqueried absence Stop block with governed-doc disk check; `0.222 ms` p50 Antigravity `256 KB` Stop claims; `0.217 ms` aggregate warm p50, `0.288 ms` p95, `0.315 ms` p99 across `2,000` calls; max workload p50 `0.283 ms`, p99 `0.347 ms`) apply to **warm in-process `epistemic_hooks.decide()`** calls, whereas standalone CLI hook latency (`114.282 ms` p50, `115.122 ms` p95, `115.708 ms` p99 across `20` cold runs) is dominated by cold Python interpreter process startup rather than guard evaluation:
+Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond latencies (`0.035 ms` p50 non-governed source edit passthrough; `0.225 ms` p50 Claude Code unqueried absence Stop block with governed-doc disk check; `0.265 ms` p50 Antigravity `256 KB` Stop claims; `0.228 ms` aggregate warm p50, `0.301 ms` p95, `0.313 ms` p99 across `2,000` calls; max workload p50 `0.298 ms`, p99 `0.356 ms`) apply to **warm in-process `epistemic_hooks.decide()`** calls, whereas standalone CLI hook latency (`121.666 ms` p50, `122.574 ms` p95, `123.581 ms` p99 across `20` cold runs) is dominated by cold Python interpreter process startup rather than guard evaluation:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Calls |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.283 | 0.314 | 0.347 | 3,483 | 0 |
-| PreToolUse: provenance unverified deny (strict) | 334 | 0.219 | 0.241 | 0.273 | 4,513 | 0 |
-| PreToolUse: clock future skew + citations check | 333 | 0.131 | 0.144 | 0.175 | 7,493 | 0 |
-| PreToolUse: non-governed source edit passthrough | 333 | 0.034 | 0.040 | 0.056 | 28,704 | 0 |
-| Stop: Antigravity claims (`256 KB` transcript w/ query) | 333 | 0.222 | 0.274 | 0.314 | 4,372 | 0 |
-| Stop: Claude Code unqueried absence claim block | 333 | 0.215 | 0.241 | 0.268 | 4,581 | 0 |
-| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.217** | **0.288** | **0.315** | **5,336** | **0** |
-| Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 114.282 | 115.122 | 115.708 | 9 | 0 |
+| PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.298 | 0.313 | 0.356 | 3,326 | 0 |
+| PreToolUse: provenance unverified deny (strict) | 334 | 0.230 | 0.239 | 0.254 | 4,332 | 0 |
+| PreToolUse: clock future skew + citations check | 333 | 0.136 | 0.146 | 0.161 | 7,313 | 0 |
+| PreToolUse: non-governed source edit passthrough | 333 | 0.035 | 0.038 | 0.043 | 28,147 | 0 |
+| Stop: Antigravity claims (`256 KB` transcript w/ query) | 333 | 0.265 | 0.278 | 0.296 | 3,751 | 0 |
+| Stop: Claude Code unqueried absence claim block | 333 | 0.225 | 0.238 | 0.269 | 4,401 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.228** | **0.301** | **0.313** | **5,008** | **0** |
+| Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 121.666 | 122.574 | 123.581 | 8 | 0 |

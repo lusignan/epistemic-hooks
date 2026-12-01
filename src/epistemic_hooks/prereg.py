@@ -1,6 +1,7 @@
 """Standalone Git-preregistered experiment & report validator (check-report)."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import subprocess
@@ -9,22 +10,40 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import glob_to_regex
+from .clock import parse_iso_timestamp
+from .config import (
+    EpistemicConfig,
+    ReportConfig,
+    glob_to_regex,
+    load_config,
+)
 from .provenance import _contains_figure_with_boundary, extract_decimal_figures
 from .transcript import strip_fenced_code_blocks
 
-_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+VALID_CHECK_STATUSES: frozenset[str] = frozenset({"pass", "fail", "needs_reader"})
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})([^\n]*)$")
 _HEADING_RE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]+(.+?)[ \t]*#*$")
 _TABLE_SEP_RE = re.compile(r"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)+\|?[ \t]*$")
 
-_DELTA_HEADER_RE = re.compile(r"(?:\b(?:delta|diff|difference|gap|lift|change)\b|Δ)", re.IGNORECASE)
+_DELTA_HEADER_RE = re.compile(
+    r"(?:\b(?:delta|diff|difference|gap|lift|change|minus)\b|Δ)",
+    re.IGNORECASE,
+)
+_BRACKET_INTERVAL_RE = re.compile(
+    r"\[\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*,\s*(-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*\]"
+)
 _INTERVAL_RE = re.compile(
-    r"(?:\[\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*\]"
+    r"(?:\[\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*,\s*-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*\]"
     r"|\b\d{2}%\s*CI\b|\bCI\b|±|\+/-|\bSE\b|\bbootstrap\b|\bp[- ]?value\b)",
     re.IGNORECASE,
 )
 _EXACT_COUNT_DISCLOSURE_RE = re.compile(
-    r"\b(?:exact[\s-]?count|non-resampled|deterministic|exhaustive|census|zero\s+sampling\s+variance)\b",
+    r"\b(?:exact[\s-]?count|non-resampled|no[\s-]?resample|deterministic|exhaustive|census|zero\s+sampling\s+variance)\b",
+    re.IGNORECASE,
+)
+_UNPAIRED_DELTA_NOTE_RE = re.compile(
+    r"\b(?:paired\s+quantities\s+omitted|pre-?computed\s+delta|single-series\s+delta|unpaired\s+delta)\b",
     re.IGNORECASE,
 )
 _SOURCE_TABLE_HEADER_RE = re.compile(
@@ -199,7 +218,7 @@ class CheckResult:
     """Result of one preregistration / report integrity check."""
 
     name: str
-    status: str  # "PASS" | "FAIL" | "NEEDS_REVIEW"
+    status: str  # "pass" | "fail" | "needs_reader"
     summary: str
     evidence: tuple[str, ...] = ()
 
@@ -214,17 +233,28 @@ class CheckResult:
 
 @dataclass(frozen=True)
 class ReportAudit:
-    """Complete 7-check audit output for check-report."""
+    """Complete 12-check triaged audit output for check-report."""
 
     brief_path: str
     report_path: str
     logs_dir: str
     repo_root: str
     checks: tuple[CheckResult, ...]
+    strict_reader: bool = False
+
+    @property
+    def verdict(self) -> str:
+        if any(c.status == "fail" for c in self.checks):
+            return "fail"
+        if any(c.status == "needs_reader" for c in self.checks):
+            return "needs_reader"
+        return "pass"
 
     @property
     def passed(self) -> bool:
-        return all(c.status != "FAIL" for c in self.checks)
+        if self.strict_reader:
+            return self.verdict == "pass"
+        return self.verdict != "fail"
 
     @property
     def exit_code(self) -> int:
@@ -232,16 +262,19 @@ class ReportAudit:
 
     def to_dict(self) -> dict[str, Any]:
         counts = {
-            "PASS": sum(1 for c in self.checks if c.status == "PASS"),
-            "FAIL": sum(1 for c in self.checks if c.status == "FAIL"),
-            "NEEDS_REVIEW": sum(1 for c in self.checks if c.status == "NEEDS_REVIEW"),
+            "pass": sum(1 for c in self.checks if c.status == "pass"),
+            "fail": sum(1 for c in self.checks if c.status == "fail"),
+            "needs_reader": sum(1 for c in self.checks if c.status == "needs_reader"),
         }
         return {
             "brief": self.brief_path,
             "report": self.report_path,
             "logs": self.logs_dir,
             "root": self.repo_root,
+            "strict_reader": self.strict_reader,
+            "verdict": self.verdict,
             "passed": self.passed,
+            "exit_code": self.exit_code,
             "counts": counts,
             "checks": [c.to_dict() for c in self.checks],
         }
@@ -678,7 +711,7 @@ def _check_answer_first(
         where = f"L{first_h2.start_line} ('{first_h2.heading}')" if first_h2 else "L1"
         return CheckResult(
             name="answer_first",
-            status="FAIL",
+            status="fail",
             summary="Report lacks an opening answer section before detailed body headings.",
             evidence=(f"First non-opening section starts at {where} with no opening answer prose.",),
         )
@@ -697,7 +730,7 @@ def _check_answer_first(
     if q_tokens and not overlap:
         return CheckResult(
             name="answer_first",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="Opening prose exists but has low lexical overlap with the brief's primary question.",
             evidence=(
                 f"Opening lines L{opening_range[0]}-L{opening_range[1]}",
@@ -707,7 +740,7 @@ def _check_answer_first(
     if not has_verdict:
         return CheckResult(
             name="answer_first",
-            status="FAIL",
+            status="fail",
             summary="Opening section does not state a concrete verdict or measured result.",
             evidence=(f"Opening lines L{opening_range[0]}-L{opening_range[1]}",),
         )
@@ -717,7 +750,7 @@ def _check_answer_first(
         ev.append(f"Matched question terms: {', '.join(overlap[:6])}")
     return CheckResult(
         name="answer_first",
-        status="PASS",
+        status="pass",
         summary="Opening section directly answers the brief's primary question.",
         evidence=tuple(ev),
     )
@@ -759,7 +792,7 @@ def _check_evidence_grades(
         lines_str = ", ".join(f"L{t.start_line}-L{t.end_line}" for t in ungraded_ext_tables)
         return CheckResult(
             name="evidence_grades",
-            status="FAIL",
+            status="fail",
             summary="External source table is missing an evidence grade column.",
             evidence=(f"Ungraded external source table(s) at {lines_str}",),
         )
@@ -780,7 +813,7 @@ def _check_evidence_grades(
     if bad_rows:
         return CheckResult(
             name="evidence_grades",
-            status="FAIL",
+            status="fail",
             summary=f"{len(bad_rows)} external source row(s) have missing or invalid evidence grades.",
             evidence=tuple(bad_rows[:10]),
         )
@@ -788,7 +821,7 @@ def _check_evidence_grades(
     if graded_tables:
         return CheckResult(
             name="evidence_grades",
-            status="PASS",
+            status="pass",
             summary=f"All {checked_rows} external source table row(s) carry valid evidence grades.",
             evidence=(
                 f"Checked {len(graded_tables)} table(s); allowed grades: {', '.join(valid_grades)}",
@@ -801,14 +834,14 @@ def _check_evidence_grades(
         if _EXTERNAL_SECTION_RE.search(sec.heading) and "http" in sec.body:
             return CheckResult(
                 name="evidence_grades",
-                status="NEEDS_REVIEW",
+                status="needs_reader",
                 summary="External sources section lists URLs without a graded evidence table.",
                 evidence=(f"Section '{sec.heading}' at L{sec.start_line}-L{sec.end_line}",),
             )
 
     return CheckResult(
         name="evidence_grades",
-        status="PASS",
+        status="pass",
         summary="No ungraded external source tables present.",
         evidence=(),
     )
@@ -832,7 +865,7 @@ def _extract_baseline_metrics(brief_text: str, manifest: dict[str, Any]) -> tupl
             in_baseline_section = "baseline" in hmatch.group(2).lower()
             continue
         if in_baseline_section or "baseline" in line.lower():
-            for fig in extract_decimal_figures(line):
+            for fig in extract_decimal_figures(line, include_inline_code=True):
                 if fig not in found:
                     found.append(fig)
     return tuple(found)
@@ -847,7 +880,7 @@ def _check_baseline_reproduced(
     if not metrics:
         return CheckResult(
             name="baseline_reproduced",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="No numeric baseline metric was found in the brief or manifest.",
             evidence=(),
         )
@@ -872,14 +905,14 @@ def _check_baseline_reproduced(
     if missing:
         return CheckResult(
             name="baseline_reproduced",
-            status="FAIL",
+            status="fail",
             summary=f"Baseline metric(s) missing at printed precision in report: {', '.join(missing)}.",
             evidence=tuple(matched_ev + [f"Missing baseline metric: {m}" for m in missing]),
         )
 
     return CheckResult(
         name="baseline_reproduced",
-        status="PASS",
+        status="pass",
         summary=f"All {len(metrics)} baseline metric(s) reproduced to exact printed precision.",
         evidence=tuple(matched_ev),
     )
@@ -902,7 +935,7 @@ def _check_git_preregistration_order(
     if rc_git != 0:
         return CheckResult(
             name="git_preregistration_order",
-            status="FAIL",
+            status="fail",
             summary="Repository root is not a valid Git working tree.",
             evidence=(f"root={repo_root}",),
         )
@@ -961,35 +994,45 @@ def _check_git_preregistration_order(
     if not reg_files:
         return CheckResult(
             name="git_preregistration_order",
-            status="FAIL",
+            status="fail",
             summary="No registration or hypothesis file found to verify commit ordering.",
             evidence=(),
         )
     if not output_files:
         return CheckResult(
             name="git_preregistration_order",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="No output artifacts found in logs directory or report path.",
             evidence=(),
         )
 
     root_res = repo_root.resolve()
     reg_commits: list[tuple[str, str, int, str, int]] = []
+    outside_reg_files: list[str] = []
     for rf in reg_files:
         try:
             rel = rf.relative_to(root_res).as_posix()
         except ValueError:
+            outside_reg_files.append(str(rf))
             continue
         first_info = _git_first_commit(root_res, rel)
         if first_info is None:
             return CheckResult(
                 name="git_preregistration_order",
-                status="FAIL",
+                status="fail",
                 summary=f"Registration file '{rel}' has no Git commit history.",
                 evidence=(f"untracked registration file: {rel}",),
             )
         latest_info = _git_latest_commit(root_res, rel) or first_info
         reg_commits.append((rel, first_info[0], first_info[1], latest_info[0], latest_info[1]))
+
+    if not reg_commits:
+        return CheckResult(
+            name="git_preregistration_order",
+            status="fail",
+            summary="Registration file(s) lie outside repo_root and cannot be verified in Git commit history.",
+            evidence=tuple(f"outside repo_root: {p}" for p in outside_reg_files[:8]),
+        )
 
     out_commits: list[tuple[str, str, int]] = []
     untracked_outputs: list[str] = []
@@ -1007,7 +1050,7 @@ def _check_git_preregistration_order(
     if not out_commits:
         return CheckResult(
             name="git_preregistration_order",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="Output artifacts are not yet committed to Git.",
             evidence=tuple(f"uncommitted output: {u}" for u in untracked_outputs[:8]),
         )
@@ -1017,11 +1060,27 @@ def _check_git_preregistration_order(
     pass_evidence: list[str] = []
 
     for r_rel, r_first_sha, r_first_ts, r_latest_sha, r_latest_ts in reg_commits:
+        rc_st, st_out, _ = _run_git(root_res, ["status", "--porcelain", "--", r_rel])
+        if rc_st == 0 and st_out.strip():
+            fail_evidence.append(
+                f"Dirty registration working-tree change on {r_rel} while output artifacts exist"
+            )
         for o_rel, o_sha, o_ts in out_commits:
             if r_first_sha == o_sha:
-                review_evidence.append(
-                    f"Same-commit introduction: {r_rel} and {o_rel} both first committed in {r_first_sha[:10]}"
-                )
+                if r_latest_sha == o_sha:
+                    review_evidence.append(
+                        f"Same-commit introduction: {r_rel} and {o_rel} both first committed in {r_first_sha[:10]}"
+                    )
+                elif _git_is_ancestor(root_res, o_sha, r_latest_sha) or o_ts < r_latest_ts:
+                    fail_evidence.append(
+                        f"Post-hoc registration edit: {r_rel} introduced with {o_rel} in {o_sha[:10]} "
+                        f"and modified later in {r_latest_sha[:10]} @ {r_latest_ts}"
+                    )
+                else:
+                    review_evidence.append(
+                        f"Non-linear commit ancestry between {r_rel} edit ({r_latest_sha[:10]}) "
+                        f"and {o_rel} ({o_sha[:10]})"
+                    )
             elif _git_is_ancestor(root_res, o_sha, r_first_sha):
                 fail_evidence.append(
                     f"Post-hoc registration: {o_rel} ({o_sha[:10]} @ {o_ts}) predates "
@@ -1036,9 +1095,9 @@ def _check_git_preregistration_order(
                         f"{r_rel} ({r_latest_sha[:10]} @ {r_latest_ts}) -> {o_rel} ({o_sha[:10]} @ {o_ts})"
                     )
                 elif r_latest_sha == o_sha:
-                    review_evidence.append(
-                        f"Same-commit registration edit: {r_rel} modified in {r_latest_sha[:10]} "
-                        f"alongside {o_rel}"
+                    fail_evidence.append(
+                        f"Prior registration rewritten in results commit: {r_rel} modified in "
+                        f"{r_latest_sha[:10]} alongside {o_rel}"
                     )
                 elif _git_is_ancestor(root_res, o_sha, r_latest_sha) or o_ts < r_latest_ts:
                     fail_evidence.append(
@@ -1063,31 +1122,46 @@ def _check_git_preregistration_order(
     if fail_evidence:
         return CheckResult(
             name="git_preregistration_order",
-            status="FAIL",
+            status="fail",
             summary="Output artifact(s) predate registration/hypothesis commit or edit in Git history.",
             evidence=tuple(fail_evidence[:10]),
         )
     if review_evidence:
         return CheckResult(
             name="git_preregistration_order",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="Registration and output artifact(s) share a commit or lack linear ancestry.",
             evidence=tuple(review_evidence[:10]),
         )
     return CheckResult(
         name="git_preregistration_order",
-        status="PASS",
+        status="pass",
         summary="Every registration/hypothesis file was finalized strictly before its output artifacts.",
         evidence=tuple(pass_evidence[:10]),
     )
 
 
+def _section_body_for_table(
+    tbl: MarkdownTable,
+    sections: tuple[MarkdownSection, ...],
+) -> str:
+    for sec in sections:
+        if sec.start_line <= tbl.start_line <= sec.end_line:
+            return strip_fenced_code_blocks(sec.body)
+    for sec in sections:
+        if sec.heading == tbl.section_heading:
+            return strip_fenced_code_blocks(sec.body)
+    return ""
+
+
 def _check_paired_deltas_and_intervals(
     tables: tuple[MarkdownTable, ...],
     sections: tuple[MarkdownSection, ...],
+    *,
+    allow_unpaired_deltas: bool = False,
 ) -> CheckResult:
-    section_body_by_heading = {s.heading: strip_fenced_code_blocks(s.body) for s in sections}
     failures: list[str] = []
+    reader_notes: list[str] = []
     checked = 0
 
     for tbl in tables:
@@ -1115,35 +1189,59 @@ def _check_paired_deltas_and_intervals(
         table_flat = " ".join(tbl.headers) + " " + " ".join(
             cell for row in tbl.rows for cell in row
         )
-        section_text = section_body_by_heading.get(tbl.section_heading, "")
+        section_text = _section_body_for_table(tbl, sections)
         has_interval = _INTERVAL_RE.search(table_flat) is not None
         has_exact_disclosure = (
             _EXACT_COUNT_DISCLOSURE_RE.search(table_flat) is not None
             or _EXACT_COUNT_DISCLOSURE_RE.search(section_text) is not None
         )
+        has_unpaired_note = (
+            allow_unpaired_deltas
+            or _UNPAIRED_DELTA_NOTE_RE.search(table_flat) is not None
+            or _UNPAIRED_DELTA_NOTE_RE.search(section_text) is not None
+        )
 
-        problems: list[str] = []
-        if non_delta_numeric_cols < 2:
-            problems.append("missing paired underlying baseline/treatment columns")
-        if not has_interval and not has_exact_disclosure:
-            problems.append(
-                "missing uncertainty interval ([lo, hi] / 95% CI) or exact-count disclosure"
-            )
-        if problems:
+        if non_delta_numeric_cols < 2 and not has_unpaired_note:
             failures.append(
-                f"Delta table at L{tbl.start_line}-L{tbl.end_line}: {'; '.join(problems)}"
+                f"Delta table at L{tbl.start_line}-L{tbl.end_line}: "
+                "missing paired underlying baseline/candidate columns"
+            )
+        for row_idx, row in enumerate(tbl.rows):
+            for cell in row:
+                for bm in _BRACKET_INTERVAL_RE.finditer(cell):
+                    try:
+                        lo = float(bm.group(1).replace(",", ""))
+                        hi = float(bm.group(2).replace(",", ""))
+                    except ValueError:
+                        continue
+                    if lo > hi:
+                        lineno = tbl.start_line + 2 + row_idx
+                        failures.append(
+                            f"Delta table at L{lineno}: inverted interval {bm.group(0)} ({lo} > {hi})"
+                        )
+        if not has_interval and not has_exact_disclosure:
+            reader_notes.append(
+                f"Delta table at L{tbl.start_line}-L{tbl.end_line}: "
+                "interval column omitted without an exact-count or no-resample disclosure"
             )
 
     if failures:
         return CheckResult(
             name="paired_deltas_and_intervals",
-            status="FAIL",
-            summary=f"{len(failures)} delta table(s) fail paired-quantity or interval requirements.",
-            evidence=tuple(failures[:10]),
+            status="fail",
+            summary=f"{len(failures)} delta table(s) missing paired underlying quantities.",
+            evidence=tuple((failures + reader_notes)[:10]),
+        )
+    if reader_notes:
+        return CheckResult(
+            name="paired_deltas_and_intervals",
+            status="needs_reader",
+            summary=f"{len(reader_notes)} delta table(s) omit uncertainty intervals without exact-count disclosure.",
+            evidence=tuple(reader_notes[:10]),
         )
     return CheckResult(
         name="paired_deltas_and_intervals",
-        status="PASS",
+        status="pass",
         summary=(
             f"All {checked} delta table(s) report paired quantities and intervals/disclosures."
             if checked
@@ -1153,16 +1251,8 @@ def _check_paired_deltas_and_intervals(
     )
 
 
-def _check_cited_artifacts_exist(
-    report_text: str,
-    repo_root: Path,
-    report_path: Path,
-    logs_dir: Path,
-) -> CheckResult:
+def _extract_cited_artifact_refs(report_text: str) -> list[tuple[int, str]]:
     cleaned = strip_fenced_code_blocks(report_text)
-    root_res = repo_root.resolve()
-    in_git = _run_git(root_res, ["rev-parse", "--is-inside-work-tree"])[0] == 0
-
     refs: list[tuple[int, str]] = []
     seen: set[str] = set()
     for lineno, line in enumerate(cleaned.splitlines(), start=1):
@@ -1192,6 +1282,18 @@ def _check_cited_artifacts_exist(
             if clean_ref not in seen:
                 seen.add(clean_ref)
                 refs.append((lineno, clean_ref))
+    return refs
+
+
+def _check_cited_artifacts_exist(
+    report_text: str,
+    repo_root: Path,
+    report_path: Path,
+    logs_dir: Path,
+) -> CheckResult:
+    root_res = repo_root.resolve()
+    in_git = _run_git(root_res, ["rev-parse", "--is-inside-work-tree"])[0] == 0
+    refs = _extract_cited_artifact_refs(report_text)
 
     missing_ev: list[str] = []
     untracked_ev: list[str] = []
@@ -1223,13 +1325,13 @@ def _check_cited_artifacts_exist(
     if issues:
         return CheckResult(
             name="cited_artifacts_exist",
-            status="FAIL",
+            status="fail",
             summary=f"{len(issues)} cited script/artifact issue(s) found.",
             evidence=tuple(issues[:12]),
         )
     return CheckResult(
         name="cited_artifacts_exist",
-        status="PASS",
+        status="pass",
         summary=f"All {ok_count} cited script and artifact path(s) exist and are Git-tracked.",
         evidence=(),
     )
@@ -1247,7 +1349,7 @@ def _check_path_containment(
     if _run_git(root_res, ["rev-parse", "--is-inside-work-tree"])[0] != 0:
         return CheckResult(
             name="path_containment",
-            status="FAIL",
+            status="fail",
             summary="Repository root is not a valid Git working tree.",
             evidence=(),
         )
@@ -1303,7 +1405,7 @@ def _check_path_containment(
     if not tracked_targets:
         return CheckResult(
             name="path_containment",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="Experiment files reside outside the specified repository root.",
             evidence=(),
         )
@@ -1313,7 +1415,7 @@ def _check_path_containment(
     if not commits:
         return CheckResult(
             name="path_containment",
-            status="NEEDS_REVIEW",
+            status="needs_reader",
             summary="No Git commits found touching the declared experiment files.",
             evidence=(),
         )
@@ -1340,16 +1442,1087 @@ def _check_path_containment(
     if violations:
         return CheckResult(
             name="path_containment",
-            status="FAIL",
+            status="fail",
             summary=f"{len(violations)} out-of-scope file write(s) detected in experiment commits.",
             evidence=tuple(violations[:12]),
         )
 
     return CheckResult(
         name="path_containment",
-        status="PASS",
+        status="pass",
         summary=f"All {len(commits)} experiment commit(s) stayed strictly inside declared paths.",
         evidence=(f"Allowed dirs: {', '.join(allowed_dirs) or '(exact declared files)'}",),
+    )
+
+
+_SHELL_FENCE_LANGS: frozenset[str] = frozenset({"bash", "sh", "zsh", "shell", "console", "shellsession"})
+_COMMAND_LINE_RE = re.compile(
+    r"(?:^|\s)(?:python3?|uv|pytest|unittest|duckdb|bash|sh|make|cargo|go|npm|npx|git|epistemic-hooks|\./[\w./-]+)\b",
+    re.IGNORECASE,
+)
+_COMMAND_LABEL_RE = re.compile(
+    r"\b(?:command|cmd|invocation|reproduce|reproduction|run\s+command|cli)\b",
+    re.IGNORECASE,
+)
+_LABELED_SHA_RE = re.compile(
+    r"\b(?:commit|git\s*(?:sha|commit|rev|revision|hash)|sha|revision)\b"
+    r"[^0-9a-fA-F\n]{0,20}`?([0-9a-fA-F]{7,40})`?\b",
+    re.IGNORECASE,
+)
+_UNLABELED_SHA_RE = re.compile(r"\b([0-9a-fA-F]{7,40})\b")
+_PROVENANCE_LINE_HINT_RE = re.compile(
+    r"\b(?:provenance|metadata|environment|reproduc|commit|sha|revision|git|run\s+id|started|ended)\b",
+    re.IGNORECASE,
+)
+_START_TS_LABEL_RE = re.compile(
+    r"\b(?:start(?:ed)?(?:[\s_-]*(?:at|time|utc|timestamp))?|run[\s_-]*start|began|begin(?:[\s_-]*time)?)\b",
+    re.IGNORECASE,
+)
+_END_TS_LABEL_RE = re.compile(
+    r"\b(?:end(?:ed)?(?:[\s_-]*(?:at|time|utc|timestamp))?|run[\s_-]*end|finish(?:ed)?(?:[\s_-]*(?:at|time))?|completed?(?:[\s_-]*(?:at|time))?)\b",
+    re.IGNORECASE,
+)
+_REPORT_TS_LABEL_RE = re.compile(
+    r"\b(?:report(?:ed)?[\s_-]*(?:at|time|timestamp|date)|generated(?:[\s_-]*at)?|authored(?:[\s_-]*at)?|updated(?:[\s_-]*at)?)\b",
+    re.IGNORECASE,
+)
+_ISO_TOKEN_FINDER_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT|PST|PDT|MST|MDT|CST|CDT|EST|EDT))?"
+)
+_REQUIRE_PROVENANCE_BRIEF_RE = re.compile(
+    r"\brequire_provenance\b(?:\s*[:=]\s*(true|false))?",
+    re.IGNORECASE,
+)
+_MIN_BUDGET_HOURS_RE = re.compile(
+    r"(?:\bmin_budget_hours\s*[:=]\s*(\d+(?:\.\d+)?)"
+    r"|\b(?:minimum\s+(?:compute\s+)?budget|(?:budget|runtime)\s+floor)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(?:h|hr|hrs|hour|hours)\b)",
+    re.IGNORECASE,
+)
+_MIN_ITERATIONS_RE = re.compile(
+    r"(?:\bmin_(?:iterations|steps)\s*[:=]\s*(\d+)"
+    r"|\b(?:minimum\s+(?:iterations|steps)|(?:iterations|steps)\s+floor)\s*[:=]?\s*(\d+)\b)",
+    re.IGNORECASE,
+)
+_ELAPSED_HOURS_RE = re.compile(
+    r"(?:\belapsed_hours\s*[:=]\s*(\d+(?:\.\d+)?)"
+    r"|\b(?:elapsed|wall[\s-]?clock|runtime|duration|compute\s+(?:used|spent)|budget\s+(?:used|spent))"
+    r"\s*[:=|]?\s*(\d+(?:\.\d+)?)\s*(h|hr|hrs|hour|hours|m|min|mins|minute|minutes)\b)",
+    re.IGNORECASE,
+)
+_ITERATIONS_RECORDED_RE = re.compile(
+    r"(?:\b(?:iterations?|steps?|epochs?|trials?)\s*(?:completed|run|executed|count)?\s*[:=|]\s*(\d+)\b"
+    r"|\b(?:iterations?|steps?|epochs?|trials?)\s+(?:completed|run|executed|count)\s+(\d+)\b"
+    r"|\b(?:completed|executed|ran|stopped\s+(?:early\s+)?(?:at|after))\s+(?:iteration|step|epoch|trial)\s+(\d+)\b"
+    r"|\b(?:completed|executed|ran|stopped\s+(?:early\s+)?(?:at|after))\s+(\d+)\s+(?:iterations?|steps?|epochs?|trials?)\b"
+    r"|\b(\d+)\s+(?:iterations?|steps?|epochs?|trials?)\s+(?:completed|run|executed)\b)",
+    re.IGNORECASE,
+)
+_EARLY_STOP_HEADING_RE = re.compile(
+    r"\b(?:early[\s-]?stop(?:ping)?|stop(?:ping)?\s+(?:justification|rationale|decision|criteria)|termination\s+(?:rationale|justification))\b",
+    re.IGNORECASE,
+)
+_RESULTS_HEADING_RE = re.compile(
+    r"\b(?:results?|findings?|evaluation|outcomes?|experiments?|measurements?)\b",
+    re.IGNORECASE,
+)
+_CLOSING_META_HEADING_RE = re.compile(
+    r"\b(?:artifacts?|provenance|references?|external\s+sources?|appendix|appendices|citations?|reproducibility)\b",
+    re.IGNORECASE,
+)
+_OPEN_QUESTIONS_HEADING_RE = re.compile(
+    r"\b(?:open\s+questions?|secondary\s+questions?|remaining\s+questions?|questions\s+to\s+address)\b",
+    re.IGNORECASE,
+)
+_COMPUTE_INVARIANCE_RE = re.compile(
+    r"(?:\b(?:further|additional|more|extra|remaining|longer)\s+"
+    r"(?:compute|budget|iterations?|steps?|runs?|time|training|samples?|trials?|hours?)"
+    r"[^.\n]{0,100}\b(?:would\s+not|will\s+not|won't|cannot|can't|unlikely\s+to|could\s+not)\s+"
+    r"(?:change|alter|reverse|overturn|affect|flip|improve|resolve)"
+    r"|\b(?:conclusion|conclusions|verdict|decision|outcome|ranking|result|results)\s+"
+    r"(?:would\s+not|will\s+not|won't|cannot|can't)\s+(?:change|flip|reverse|alter)"
+    r"|\b(?:futility\s+bound|irreversibly\s+dominated|provably\s+cannot\s+reach|plateaued\s+with\s+zero\s+chance)\b)",
+    re.IGNORECASE,
+)
+
+
+def _extract_fenced_blocks(text: str) -> list[tuple[str, str]]:
+    blocks: list[tuple[str, str]] = []
+    fence_char = ""
+    fence_len = 0
+    cur_lang = ""
+    cur_lines: list[str] = []
+    for line in text.splitlines():
+        if not fence_char:
+            m = _FENCE_OPEN_RE.match(line)
+            if m:
+                marker = m.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                info = (m.group(2) or "").strip()
+                cur_lang = info.split()[0].lower() if info else ""
+                cur_lines = []
+        else:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and all(ch == fence_char for ch in stripped):
+                blocks.append((cur_lang, "\n".join(cur_lines)))
+                fence_char = ""
+                fence_len = 0
+                cur_lang = ""
+                cur_lines = []
+            else:
+                cur_lines.append(line)
+    return blocks
+
+
+def _extract_provenance_timestamps(
+    cleaned_report: str,
+) -> tuple[dt.datetime | None, dt.datetime | None, dt.datetime | None]:
+    start_ts: dt.datetime | None = None
+    end_ts: dt.datetime | None = None
+    report_ts: dt.datetime | None = None
+
+    for line in cleaned_report.splitlines():
+        ts_matches = [m.group(0) for m in _ISO_TOKEN_FINDER_RE.finditer(line)]
+        if not ts_matches:
+            continue
+        parsed_list = [p for raw in ts_matches if (p := parse_iso_timestamp(raw)) is not None]
+        if not parsed_list:
+            continue
+
+        has_start = _START_TS_LABEL_RE.search(line) is not None
+        has_end = _END_TS_LABEL_RE.search(line) is not None
+        has_report = _REPORT_TS_LABEL_RE.search(line) is not None
+
+        if has_start and has_end and len(parsed_list) >= 2:
+            if start_ts is None:
+                start_ts = parsed_list[0]
+            if end_ts is None:
+                end_ts = parsed_list[1]
+            continue
+
+        if has_report and not has_start and not has_end:
+            if report_ts is None:
+                report_ts = parsed_list[0]
+            continue
+        if has_start:
+            if start_ts is None:
+                start_ts = parsed_list[0]
+            if has_end and len(parsed_list) >= 2 and end_ts is None:
+                end_ts = parsed_list[1]
+            continue
+        if has_end:
+            if end_ts is None:
+                end_ts = parsed_list[-1]
+            continue
+
+        # Explicit range line like "Window: 2026-11-28T10:00:00Z -> 2026-11-28T11:00:00Z"
+        if len(parsed_list) >= 2 and re.search(r"(?:->|\.\.|\bto\b)", line, re.IGNORECASE):
+            if start_ts is None:
+                start_ts = parsed_list[0]
+            if end_ts is None:
+                end_ts = parsed_list[1]
+
+    return start_ts, end_ts, report_ts
+
+
+def _check_provenance_sources(
+    brief_text: str,
+    report_text: str,
+    sections: tuple[MarkdownSection, ...],
+    tables: tuple[MarkdownTable, ...],
+    repo_root: Path,
+    report_path: Path,
+    manifest: dict[str, Any],
+    cr_cfg: ReportConfig,
+) -> tuple[CheckResult, dt.datetime | None, dt.datetime | None]:
+    prov_cfg = manifest.get("provenance")
+    if isinstance(prov_cfg, dict) and prov_cfg.get("enabled") is False:
+        return (
+            CheckResult(
+                name="provenance_sources",
+                status="pass",
+                summary="Provenance sources check disabled by manifest.",
+                evidence=(),
+            ),
+            None,
+            None,
+        )
+
+    cleaned_report = strip_fenced_code_blocks(report_text)
+    fenced_blocks = _extract_fenced_blocks(report_text)
+
+    # Determine whether provenance metadata is strictly required.
+    req_all = cr_cfg.require_provenance_sources
+    req_cmd = req_all
+    req_sha = req_all
+    req_ts = req_all
+    if isinstance(prov_cfg, dict):
+        if prov_cfg.get("required") is True or prov_cfg.get("require_provenance_sources") is True:
+            req_all = True
+            req_cmd = req_sha = req_ts = True
+        if prov_cfg.get("require_command") is True:
+            req_cmd = True
+        if prov_cfg.get("require_git_sha") is True:
+            req_sha = True
+        if prov_cfg.get("require_timestamps") is True:
+            req_ts = True
+
+    brief_sections = parse_markdown_sections(brief_text)
+    if any(re.search(r"\bprovenance\b", sec.heading, re.IGNORECASE) for sec in brief_sections):
+        req_cmd = req_sha = req_ts = True
+    else:
+        brief_clean = strip_fenced_code_blocks(brief_text)
+        m_req = _REQUIRE_PROVENANCE_BRIEF_RE.search(brief_clean)
+        if m_req is not None and (m_req.group(1) or "true").lower() != "false":
+            req_cmd = req_sha = req_ts = True
+
+    # 1. Command detection (fenced shell blocks or provenance/metadata lines & tables)
+    found_command = ""
+    for lang, body in fenced_blocks:
+        body_lines = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+        if not body_lines:
+            continue
+        if lang in _SHELL_FENCE_LANGS:
+            found_command = body_lines[0][:120]
+            break
+        if lang == "" and any(_COMMAND_LINE_RE.search(ln) for ln in body_lines):
+            found_command = body_lines[0][:120]
+            break
+
+    if not found_command:
+        for line in cleaned_report.splitlines():
+            if _COMMAND_LABEL_RE.search(line):
+                bt = _BACKTICK_RE.search(line)
+                if bt and bt.group(1).strip():
+                    found_command = bt.group(1).strip()[:120]
+                    break
+                if _COMMAND_LINE_RE.search(line):
+                    found_command = line.strip()[:120]
+                    break
+    if not found_command:
+        for tbl in tables:
+            for row in tbl.rows:
+                if len(row) >= 2 and _COMMAND_LABEL_RE.search(row[0]) and row[1].strip():
+                    found_command = row[1].strip(" `")[:120]
+                    break
+            if found_command:
+                break
+
+    # 2. Git SHA detection
+    found_sha = ""
+    for line in cleaned_report.splitlines():
+        m_lab = _LABELED_SHA_RE.search(line)
+        if m_lab is not None:
+            found_sha = m_lab.group(1)
+            break
+    if not found_sha:
+        # Check provenance/metadata tables and sections for unlabeled hex SHA (requiring >=1 digit).
+        prov_lines: list[str] = []
+        for sec in sections:
+            if _PROVENANCE_LINE_HINT_RE.search(sec.heading):
+                prov_lines.extend(strip_fenced_code_blocks(sec.body).splitlines())
+        for line in cleaned_report.splitlines():
+            if _PROVENANCE_LINE_HINT_RE.search(line):
+                prov_lines.append(line)
+        for line in prov_lines:
+            for m_un in _UNLABELED_SHA_RE.finditer(line):
+                tok = m_un.group(1)
+                has_digit = any(ch.isdigit() for ch in tok)
+                has_hex_alpha = any(ch in "abcdefABCDEF" for ch in tok)
+                if has_digit and (has_hex_alpha or len(tok) >= 12):
+                    found_sha = tok
+                    break
+            if found_sha:
+                break
+
+    # 3. Wall timestamps & impossible clock ordering checks
+    start_ts, end_ts, report_ts = _extract_provenance_timestamps(cleaned_report)
+    clock_errors: list[str] = []
+    if (
+        start_ts is not None
+        and end_ts is not None
+        and end_ts.astimezone(dt.timezone.utc) < start_ts.astimezone(dt.timezone.utc)
+    ):
+        clock_errors.append(
+            f"Impossible clock order: end ({end_ts.isoformat()}) < start ({start_ts.isoformat()})"
+        )
+    if (
+        report_ts is not None
+        and start_ts is not None
+        and report_ts.astimezone(dt.timezone.utc) < start_ts.astimezone(dt.timezone.utc)
+    ):
+        clock_errors.append(
+            f"Impossible clock order: report timestamp ({report_ts.isoformat()}) < start ({start_ts.isoformat()})"
+        )
+    if (
+        report_ts is not None
+        and end_ts is not None
+        and report_ts.astimezone(dt.timezone.utc) < end_ts.astimezone(dt.timezone.utc)
+    ):
+        clock_errors.append(
+            f"Impossible clock order: report timestamp ({report_ts.isoformat()}) < end ({end_ts.isoformat()})"
+        )
+
+    if end_ts is not None or start_ts is not None:
+        root_res = repo_root.resolve()
+        if _run_git(root_res, ["rev-parse", "--is-inside-work-tree"])[0] == 0:
+            try:
+                rel_rep = report_path.resolve().relative_to(root_res).as_posix()
+            except ValueError:
+                rel_rep = ""
+            if rel_rep:
+                latest_rep = _git_latest_commit(root_res, rel_rep)
+                if latest_rep is not None:
+                    commit_epoch = latest_rep[1]
+                    skew_tol = cr_cfg.clock_skew_tolerance_seconds
+                    if end_ts is not None:
+                        end_epoch = end_ts.astimezone(dt.timezone.utc).timestamp()
+                        if commit_epoch + skew_tol < end_epoch:
+                            clock_errors.append(
+                                f"Impossible clock order: report Git commit ({latest_rep[0][:10]} @ {commit_epoch}) "
+                                f"predates run end ({end_ts.isoformat()}) beyond tolerance {skew_tol}s"
+                            )
+                    if start_ts is not None:
+                        start_epoch = start_ts.astimezone(dt.timezone.utc).timestamp()
+                        if commit_epoch + skew_tol < start_epoch:
+                            clock_errors.append(
+                                f"Impossible clock order: report Git commit ({latest_rep[0][:10]} @ {commit_epoch}) "
+                                f"predates run start ({start_ts.isoformat()}) beyond tolerance {skew_tol}s"
+                            )
+
+    if clock_errors:
+        return (
+            CheckResult(
+                name="provenance_sources",
+                status="fail",
+                summary="Report provenance contains impossible timestamp ordering.",
+                evidence=tuple(clock_errors[:8]),
+            ),
+            start_ts,
+            end_ts,
+        )
+
+    missing_required: list[str] = []
+    if not found_command and req_cmd:
+        missing_required.append("run command")
+    if not found_sha and req_sha:
+        missing_required.append("git SHA")
+    if (start_ts is None or end_ts is None) and req_ts:
+        missing_required.append("start/end wall timestamps")
+
+    if missing_required:
+        return (
+            CheckResult(
+                name="provenance_sources",
+                status="fail",
+                summary=f"Required provenance metadata missing: {', '.join(missing_required)}.",
+                evidence=tuple(f"Missing required: {m}" for m in missing_required),
+            ),
+            start_ts,
+            end_ts,
+        )
+
+    if (start_ts is None) != (end_ts is None):
+        which = "end" if start_ts is not None else "start"
+        return (
+            CheckResult(
+                name="provenance_sources",
+                status="needs_reader",
+                summary=f"Provenance records only one wall timestamp (missing {which} timestamp).",
+                evidence=(f"Missing {which} wall timestamp",),
+            ),
+            start_ts,
+            end_ts,
+        )
+
+    ev_items: list[str] = []
+    if found_command:
+        ev_items.append(f"Command: {found_command}")
+    if found_sha:
+        ev_items.append(f"Git SHA: {found_sha}")
+    if start_ts is not None and end_ts is not None:
+        ev_items.append(f"Window: {start_ts.isoformat()} -> {end_ts.isoformat()}")
+    summary_msg = (
+        "Report records valid command, git SHA, and ordered start/end timestamps."
+        if (found_command and found_sha and start_ts is not None and end_ts is not None)
+        else "Provenance timestamps/ordering verified (provenance metadata not strictly required)."
+    )
+    return (
+        CheckResult(
+            name="provenance_sources",
+            status="pass",
+            summary=summary_msg,
+            evidence=tuple(ev_items),
+        ),
+        start_ts,
+        end_ts,
+    )
+
+
+def _check_log_storage_hygiene(
+    logs_dir: Path,
+    brief_path: Path,
+    report_path: Path,
+    manifest_path: Path | None,
+    cr_cfg: ReportConfig,
+) -> CheckResult:
+    forbidden = {
+        s.lower() if s.startswith(".") else "." + s.lower()
+        for s in cr_cfg.forbidden_log_suffixes
+        if s.strip()
+    }
+    if cr_cfg.forbid_json_log_dumps:
+        forbidden.update({".json", ".jsonl"})
+    allowed = {
+        s.lower() if s.startswith(".") else "." + s.lower()
+        for s in cr_cfg.allowed_log_suffixes
+        if s.strip()
+    }
+
+    excluded_exact: set[Path] = {brief_path.resolve(), report_path.resolve()}
+    if manifest_path is not None and manifest_path.is_file():
+        excluded_exact.add(manifest_path.resolve())
+
+    logs_res = logs_dir.resolve()
+    violations: list[str] = []
+    reader_notes: list[str] = []
+    checked_files = 0
+
+    for item in sorted(logs_res.rglob("*")):
+        if not item.is_file() or item.name == ".DS_Store":
+            continue
+        item_res = item.resolve()
+        if item_res in excluded_exact:
+            continue
+        rel = item.relative_to(logs_res).as_posix()
+        suffix = item.suffix.lower()
+        if suffix in _SCRIPT_EXTENSIONS and suffix not in forbidden and suffix not in allowed:
+            continue
+        checked_files += 1
+        try:
+            size = item_res.stat().st_size
+        except OSError as exc:
+            violations.append(f"Unreadable log artifact {rel}: {exc}")
+            continue
+        if size == 0:
+            reader_notes.append(f"Zero-byte log artifact: {rel}")
+        if suffix in forbidden:
+            violations.append(f"Forbidden log suffix ({suffix}): {rel}")
+        elif allowed and suffix not in allowed:
+            violations.append(
+                f"Disallowed log suffix ({suffix or '(none)'}): {rel} "
+                f"(allowed: {', '.join(sorted(allowed))})"
+            )
+
+    if violations:
+        return CheckResult(
+            name="log_storage_hygiene",
+            status="fail",
+            summary=f"{len(violations)} log storage hygiene violation(s) found.",
+            evidence=tuple((violations + reader_notes)[:12]),
+        )
+    if checked_files == 0:
+        return CheckResult(
+            name="log_storage_hygiene",
+            status="needs_reader",
+            summary="Logs directory contains zero artifact files.",
+            evidence=(f"logs_dir={logs_res}",),
+        )
+    if reader_notes:
+        return CheckResult(
+            name="log_storage_hygiene",
+            status="needs_reader",
+            summary=f"{len(reader_notes)} zero-byte log file(s) require reader inspection.",
+            evidence=tuple(reader_notes[:12]),
+        )
+    return CheckResult(
+        name="log_storage_hygiene",
+        status="pass",
+        summary=f"All {checked_files} log artifact(s) pass suffix and non-empty storage checks.",
+        evidence=(),
+    )
+
+
+def _extract_open_questions(brief_text: str, manifest: dict[str, Any]) -> tuple[str, ...]:
+    questions: list[str] = []
+    for section_key in ("experiment", "budget"):
+        sec_cfg = manifest.get(section_key)
+        if isinstance(sec_cfg, dict) and isinstance(sec_cfg.get("open_questions"), list):
+            for q in sec_cfg["open_questions"]:
+                if isinstance(q, str) and q.strip() and q.strip() not in questions:
+                    questions.append(q.strip())
+
+    brief_sections = parse_markdown_sections(brief_text)
+    for sec in brief_sections:
+        if _OPEN_QUESTIONS_HEADING_RE.search(sec.heading):
+            for raw_line in strip_fenced_code_blocks(sec.body).splitlines():
+                stripped = re.sub(r"^\s*(?:[-*+]|\d+[.)])\s*", "", raw_line).strip()
+                if stripped and len(stripped) >= 6 and stripped not in questions:
+                    questions.append(stripped)
+    return tuple(questions)
+
+
+def _extract_budget_floors(
+    brief_text: str,
+    cr_cfg: ReportConfig,
+) -> tuple[float, int]:
+    min_hours = cr_cfg.min_budget_hours
+    min_iters = cr_cfg.min_iterations
+    cleaned = strip_fenced_code_blocks(brief_text)
+    if min_hours <= 0.0:
+        m_h = _MIN_BUDGET_HOURS_RE.search(cleaned)
+        if m_h is not None:
+            raw_h = m_h.group(1) or m_h.group(2)
+            if raw_h:
+                try:
+                    min_hours = float(raw_h)
+                except ValueError:
+                    min_hours = 0.0
+    if min_iters <= 0:
+        m_i = _MIN_ITERATIONS_RE.search(cleaned)
+        if m_i is not None:
+            raw_i = m_i.group(1) or m_i.group(2)
+            if raw_i:
+                try:
+                    min_iters = int(raw_i)
+                except ValueError:
+                    min_iters = 0
+    return min_hours, min_iters
+
+
+def _extract_recorded_usage(
+    cleaned_report: str,
+    start_ts: dt.datetime | None,
+    end_ts: dt.datetime | None,
+) -> tuple[float | None, int | None]:
+    elapsed_hours: float | None = None
+    m_h = _ELAPSED_HOURS_RE.search(cleaned_report)
+    if m_h is not None:
+        if m_h.group(1):
+            try:
+                elapsed_hours = float(m_h.group(1))
+            except ValueError:
+                elapsed_hours = None
+        elif m_h.group(2):
+            try:
+                val = float(m_h.group(2))
+                unit = (m_h.group(3) or "h").lower()
+                elapsed_hours = val / 60.0 if unit.startswith("m") else val
+            except ValueError:
+                elapsed_hours = None
+    if elapsed_hours is None and start_ts is not None and end_ts is not None:
+        delta_s = (end_ts.astimezone(dt.timezone.utc) - start_ts.astimezone(dt.timezone.utc)).total_seconds()
+        if delta_s >= 0.0:
+            elapsed_hours = delta_s / 3600.0
+
+    recorded_iters: int | None = None
+    m_i = _ITERATIONS_RECORDED_RE.search(cleaned_report)
+    if m_i is not None:
+        raw_i = next((g for g in m_i.groups() if g), None)
+        if raw_i:
+            try:
+                recorded_iters = int(raw_i)
+            except ValueError:
+                recorded_iters = None
+    return elapsed_hours, recorded_iters
+
+
+def _validate_early_stop_section(
+    sections: tuple[MarkdownSection, ...],
+    open_questions: tuple[str, ...],
+) -> tuple[bool, list[str]]:
+    es_indices = [
+        idx for idx, sec in enumerate(sections) if _EARLY_STOP_HEADING_RE.search(sec.heading)
+    ]
+    if not es_indices:
+        return False, ["Missing explicit closing early-stop justification section."]
+
+    es_idx = es_indices[-1]
+    es_sec = sections[es_idx]
+    issues: list[str] = []
+
+    end_idx = es_idx + 1
+    es_body_parts: list[str] = [es_sec.body]
+    es_end_line = es_sec.end_line
+    while end_idx < len(sections) and sections[end_idx].level > es_sec.level:
+        child = sections[end_idx]
+        if child.heading:
+            es_body_parts.append(child.heading)
+        if child.body:
+            es_body_parts.append(child.body)
+        es_end_line = max(es_end_line, child.end_line)
+        end_idx += 1
+
+    # Verify closing placement: must appear at/after any Results section and have only closing metadata after it.
+    result_indices = [
+        idx for idx, sec in enumerate(sections) if _RESULTS_HEADING_RE.search(sec.heading)
+    ]
+    if result_indices and es_idx < result_indices[0]:
+        issues.append(
+            f"Early-stop section '{es_sec.heading}' (L{es_sec.start_line}) appears before Results "
+            f"('{sections[result_indices[0]].heading}' at L{sections[result_indices[0]].start_line}); "
+            "must be placed in the closing headings."
+        )
+    trailing_non_meta = [
+        sec.heading
+        for sec in sections[end_idx:]
+        if sec.heading and not _CLOSING_META_HEADING_RE.search(sec.heading)
+    ]
+    if trailing_non_meta:
+        issues.append(
+            f"Early-stop section '{es_sec.heading}' is not a closing section "
+            f"(followed by body section(s): {', '.join(trailing_non_meta[:3])})."
+        )
+
+    body_clean = strip_fenced_code_blocks("\n".join(es_body_parts)).strip()
+    if _COMPUTE_INVARIANCE_RE.search(body_clean) is None:
+        issues.append(
+            f"Early-stop section '{es_sec.heading}' (L{es_sec.start_line}-L{es_end_line}) "
+            "must explain why further compute would not change conclusions."
+        )
+
+    body_tokens = {w.lower() for w in _WORD_RE.findall(body_clean)}
+    body_stems = {_stem_token(w) for w in body_tokens}
+    for question in open_questions:
+        q_tokens = {
+            w.lower() for w in _WORD_RE.findall(question) if w.lower() not in _STOPWORDS
+        }
+        if not q_tokens:
+            continue
+        if not any(_tokens_match(qt, body_tokens, body_stems) for qt in q_tokens):
+            issues.append(f"Early-stop section omits open question: {question[:120]}")
+
+    return len(issues) == 0, issues
+
+
+def _check_early_stop_justification(
+    brief_text: str,
+    report_text: str,
+    sections: tuple[MarkdownSection, ...],
+    manifest: dict[str, Any],
+    cr_cfg: ReportConfig,
+    start_ts: dt.datetime | None,
+    end_ts: dt.datetime | None,
+) -> CheckResult:
+    min_hours, min_iters = _extract_budget_floors(brief_text, cr_cfg)
+    if min_hours <= 0.0 and min_iters <= 0:
+        return CheckResult(
+            name="early_stop_justification",
+            status="pass",
+            summary="No minimum compute budget or iteration floor declared.",
+            evidence=(),
+        )
+
+    cleaned_report = strip_fenced_code_blocks(report_text)
+    elapsed_hours, recorded_iters = _extract_recorded_usage(cleaned_report, start_ts, end_ts)
+    open_questions = _extract_open_questions(brief_text, manifest)
+
+    below_reasons: list[str] = []
+    if min_hours > 0.0 and elapsed_hours is not None and elapsed_hours + 1e-9 < min_hours:
+        below_reasons.append(f"elapsed_hours={elapsed_hours:.2f} < min_budget_hours={min_hours:.2f}")
+    if min_iters > 0 and recorded_iters is not None and recorded_iters < min_iters:
+        below_reasons.append(f"iterations={recorded_iters} < min_iterations={min_iters}")
+
+    if below_reasons:
+        ok, issues = _validate_early_stop_section(sections, open_questions)
+        if not ok:
+            return CheckResult(
+                name="early_stop_justification",
+                status="fail",
+                summary=f"Run stopped below declared floor ({'; '.join(below_reasons)}) without complete early-stop justification.",
+                evidence=tuple((below_reasons + issues)[:10]),
+            )
+        return CheckResult(
+            name="early_stop_justification",
+            status="pass",
+            summary=f"Early stop ({'; '.join(below_reasons)}) is justified in a closing section covering all open questions.",
+            evidence=tuple(below_reasons),
+        )
+
+    hours_unrecorded = min_hours > 0.0 and elapsed_hours is None
+    iters_unrecorded = min_iters > 0 and recorded_iters is None
+    if hours_unrecorded or iters_unrecorded:
+        has_es_section = any(_EARLY_STOP_HEADING_RE.search(sec.heading) for sec in sections)
+        if has_es_section:
+            ok, issues = _validate_early_stop_section(sections, open_questions)
+            if not ok:
+                return CheckResult(
+                    name="early_stop_justification",
+                    status="fail",
+                    summary="Report includes an incomplete early-stop justification section.",
+                    evidence=tuple(issues[:10]),
+                )
+        missing_parts: list[str] = []
+        if hours_unrecorded:
+            missing_parts.append(f"elapsed hours (floor={min_hours})")
+        if iters_unrecorded:
+            missing_parts.append(f"iterations (floor={min_iters})")
+        return CheckResult(
+            name="early_stop_justification",
+            status="needs_reader",
+            summary=f"Declared compute floor cannot be verified; report omits {', '.join(missing_parts)}.",
+            evidence=tuple(f"Unrecorded usage: {p}" for p in missing_parts),
+        )
+
+    met_ev: list[str] = []
+    if min_hours > 0.0 and elapsed_hours is not None:
+        met_ev.append(f"elapsed_hours={elapsed_hours:.2f} >= min_budget_hours={min_hours:.2f}")
+    if min_iters > 0 and recorded_iters is not None:
+        met_ev.append(f"iterations={recorded_iters} >= min_iterations={min_iters}")
+    return CheckResult(
+        name="early_stop_justification",
+        status="pass",
+        summary="Recorded compute usage meets or exceeds declared floor(s).",
+        evidence=tuple(met_ev),
+    )
+
+
+def _check_evidence_mix_balance(
+    report_text: str,
+    tables: tuple[MarkdownTable, ...],
+    cr_cfg: ReportConfig,
+) -> CheckResult:
+    external_count = 0
+    measured_count = 0
+    argued_count = 0
+    asserted_count = 0
+    external_table_ids: set[int] = set()
+
+    for idx, tbl in enumerate(tables):
+        grade_col = -1
+        has_ref_col = False
+        for c_idx, header in enumerate(tbl.headers):
+            if _SOURCE_TABLE_HEADER_RE.search(header):
+                grade_col = c_idx
+            if _SOURCE_TABLE_REF_RE.search(header):
+                has_ref_col = True
+        is_ext_sec = _EXTERNAL_SECTION_RE.search(tbl.section_heading) is not None
+        if grade_col != -1 and (has_ref_col or is_ext_sec):
+            external_table_ids.add(idx)
+            for row in tbl.rows:
+                external_count += 1
+                raw_g = row[grade_col] if grade_col < len(row) else ""
+                norm_g = raw_g.strip(" `*_\t").lower()
+                if norm_g == "measured":
+                    measured_count += 1
+                elif norm_g == "argued":
+                    argued_count += 1
+                elif norm_g == "asserted":
+                    asserted_count += 1
+
+    empirical_table_count = 0
+    for idx, tbl in enumerate(tables):
+        if idx in external_table_ids:
+            continue
+        if any(_NUMERIC_CELL_RE.search(cell) is not None for row in tbl.rows for cell in row):
+            empirical_table_count += 1
+
+    cited_artifacts = _extract_cited_artifact_refs(report_text)
+    internal_count = empirical_table_count + len(cited_artifacts)
+    total_units = external_count + internal_count
+    external_share = (external_count / total_units) if total_units > 0 else 0.0
+    internal_share = (internal_count / total_units) if total_units > 0 else 0.0
+    measured_share = (measured_count / external_count) if external_count > 0 else 0.0
+
+    summary_ev = (
+        f"external={external_count} (measured={measured_count}, argued={argued_count}, asserted={asserted_count}); "
+        f"internal={internal_count} (empirical_tables={empirical_table_count}, cited_artifacts={len(cited_artifacts)})",
+        f"shares: external={external_share:.2f}, internal={internal_share:.2f}, measured_grade={measured_share:.2f}",
+    )
+
+    failures: list[str] = []
+    if cr_cfg.mixed_research_mode:
+        if external_count < 1:
+            failures.append("mixed_research_mode requires at least 1 graded external source (found 0)")
+        if internal_count < 1:
+            failures.append(
+                "mixed_research_mode requires at least 1 internal empirical table or artifact (found 0)"
+            )
+    if cr_cfg.min_external_sources > 0 and external_count < cr_cfg.min_external_sources:
+        failures.append(
+            f"external_sources={external_count} < min_external_sources={cr_cfg.min_external_sources}"
+        )
+    if cr_cfg.min_internal_sources > 0 and internal_count < cr_cfg.min_internal_sources:
+        failures.append(
+            f"internal_sources={internal_count} < min_internal_sources={cr_cfg.min_internal_sources}"
+        )
+    if cr_cfg.min_external_share > 0.0 and external_share + 1e-9 < cr_cfg.min_external_share:
+        failures.append(
+            f"external_share={external_share:.2f} < min_external_share={cr_cfg.min_external_share:.2f}"
+        )
+    if cr_cfg.min_internal_share > 0.0 and internal_share + 1e-9 < cr_cfg.min_internal_share:
+        failures.append(
+            f"internal_share={internal_share:.2f} < min_internal_share={cr_cfg.min_internal_share:.2f}"
+        )
+    if cr_cfg.min_measured_grade_share > 0.0 and (
+        external_count == 0 or measured_share + 1e-9 < cr_cfg.min_measured_grade_share
+    ):
+        failures.append(
+            f"measured_grade_share={measured_share:.2f} < min_measured_grade_share={cr_cfg.min_measured_grade_share:.2f}"
+        )
+
+    if failures:
+        return CheckResult(
+            name="evidence_mix_balance",
+            status="fail",
+            summary=f"{len(failures)} evidence mix balance requirement(s) violated.",
+            evidence=tuple(failures + list(summary_ev)),
+        )
+    if external_count > 0 and asserted_count == external_count:
+        return CheckResult(
+            name="evidence_mix_balance",
+            status="needs_reader",
+            summary="All graded external sources are 'asserted' (0 measured or argued).",
+            evidence=summary_ev,
+        )
+    return CheckResult(
+        name="evidence_mix_balance",
+        status="pass",
+        summary="Evidence mix balance satisfies configured external/internal and grade thresholds.",
+        evidence=summary_ev,
+    )
+
+
+def _check_paired_quantities_in_deltas(
+    tables: tuple[MarkdownTable, ...],
+    sections: tuple[MarkdownSection, ...],
+    *,
+    allow_unpaired_deltas: bool = False,
+) -> CheckResult:
+    failures: list[str] = []
+    reader_notes: list[str] = []
+    checked = 0
+
+    for tbl in tables:
+        delta_cols = [
+            idx for idx, header in enumerate(tbl.headers) if _DELTA_HEADER_RE.search(header)
+        ]
+        if not delta_cols:
+            continue
+        checked += 1
+
+        underlying_cols: list[int] = []
+        for col_idx, header_text in enumerate(tbl.headers):
+            if col_idx in delta_cols:
+                continue
+            if _INTERVAL_RE.search(header_text):
+                continue
+            if any(
+                col_idx < len(row) and _NUMERIC_CELL_RE.search(row[col_idx]) is not None
+                for row in tbl.rows
+            ):
+                underlying_cols.append(col_idx)
+
+        table_flat = " ".join(tbl.headers) + " " + " ".join(
+            cell for row in tbl.rows for cell in row
+        )
+        section_text = _section_body_for_table(tbl, sections)
+        has_unpaired_note = (
+            allow_unpaired_deltas
+            or _UNPAIRED_DELTA_NOTE_RE.search(table_flat) is not None
+            or _UNPAIRED_DELTA_NOTE_RE.search(section_text) is not None
+        )
+        has_interval = _INTERVAL_RE.search(table_flat) is not None
+        has_exact_disclosure = (
+            _EXACT_COUNT_DISCLOSURE_RE.search(table_flat) is not None
+            or _EXACT_COUNT_DISCLOSURE_RE.search(section_text) is not None
+        )
+
+        if not has_unpaired_note:
+            if len(underlying_cols) < 2:
+                failures.append(
+                    f"Delta table at L{tbl.start_line}-L{tbl.end_line}: "
+                    "missing paired underlying baseline/candidate columns"
+                )
+            else:
+                for row_idx, row in enumerate(tbl.rows):
+                    has_delta_num = any(
+                        d_col < len(row) and _NUMERIC_CELL_RE.search(row[d_col]) is not None
+                        for d_col in delta_cols
+                    )
+                    if not has_delta_num:
+                        continue
+                    paired_nums = sum(
+                        1
+                        for u_col in underlying_cols
+                        if u_col < len(row) and _NUMERIC_CELL_RE.search(row[u_col]) is not None
+                    )
+                    if paired_nums < 2:
+                        lineno = tbl.start_line + 2 + row_idx
+                        failures.append(
+                            f"Delta row at L{lineno}: reports delta without paired baseline/candidate values "
+                            f"(found {paired_nums} underlying numeric cell(s))"
+                        )
+
+        if not has_interval and not has_exact_disclosure:
+            reader_notes.append(
+                f"Delta table at L{tbl.start_line}-L{tbl.end_line}: "
+                "interval column omitted without an exact-count or no-resample note"
+            )
+
+    if failures:
+        return CheckResult(
+            name="paired_quantities_in_deltas",
+            status="fail",
+            summary=f"{len(failures)} delta table/row(s) lack paired underlying quantities.",
+            evidence=tuple((failures + reader_notes)[:10]),
+        )
+    if reader_notes:
+        return CheckResult(
+            name="paired_quantities_in_deltas",
+            status="needs_reader",
+            summary=f"{len(reader_notes)} delta table(s) omit intervals without exact-count/no-resample note.",
+            evidence=tuple(reader_notes[:10]),
+        )
+    return CheckResult(
+        name="paired_quantities_in_deltas",
+        status="pass",
+        summary=(
+            f"All {checked} delta table(s) report row-level paired quantities and intervals/disclosures."
+            if checked
+            else "No delta tables requiring paired-quantity verification."
+        ),
+        evidence=(),
+    )
+
+
+def _normalize_manifest_suffixes(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return fallback
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        norm = item.strip().lower()
+        if not norm.startswith("."):
+            norm = "." + norm
+        if norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return tuple(out)
+
+
+def _resolve_check_report_settings(
+    base: ReportConfig,
+    top_strict_reader: bool,
+    manifest: dict[str, Any],
+    strict_reader_override: bool | None,
+) -> ReportConfig:
+    strict_reader = base.strict_reader or top_strict_reader
+    require_provenance_sources = base.require_provenance_sources
+    clock_skew_tolerance_seconds = base.clock_skew_tolerance_seconds
+    forbidden_log_suffixes = base.forbidden_log_suffixes
+    allowed_log_suffixes = base.allowed_log_suffixes
+    forbid_json_log_dumps = base.forbid_json_log_dumps
+    min_budget_hours = base.min_budget_hours
+    min_iterations = base.min_iterations
+    mixed_research_mode = base.mixed_research_mode
+    min_external_share = base.min_external_share
+    min_internal_share = base.min_internal_share
+    min_external_sources = base.min_external_sources
+    min_internal_sources = base.min_internal_sources
+    min_measured_grade_share = base.min_measured_grade_share
+    allow_unpaired_deltas = base.allow_unpaired_deltas
+
+    for key in ("report", "check_report", "experiment"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict):
+            if isinstance(sec.get("strict_reader"), bool):
+                strict_reader = sec["strict_reader"]
+            if isinstance(sec.get("allow_unpaired_deltas"), bool):
+                allow_unpaired_deltas = sec["allow_unpaired_deltas"]
+
+    prov_cfg = manifest.get("provenance")
+    if isinstance(prov_cfg, dict):
+        if isinstance(prov_cfg.get("required"), bool):
+            require_provenance_sources = prov_cfg["required"]
+        elif isinstance(prov_cfg.get("require_provenance_sources"), bool):
+            require_provenance_sources = prov_cfg["require_provenance_sources"]
+        raw_skew = prov_cfg.get("clock_skew_tolerance_seconds")
+        if isinstance(raw_skew, int) and not isinstance(raw_skew, bool) and raw_skew >= 0:
+            clock_skew_tolerance_seconds = raw_skew
+
+    logs_cfg = manifest.get("logs")
+    if isinstance(logs_cfg, dict):
+        if "forbidden_suffixes" in logs_cfg:
+            forbidden_log_suffixes = _normalize_manifest_suffixes(
+                logs_cfg["forbidden_suffixes"], forbidden_log_suffixes
+            )
+        elif "forbidden_log_suffixes" in logs_cfg:
+            forbidden_log_suffixes = _normalize_manifest_suffixes(
+                logs_cfg["forbidden_log_suffixes"], forbidden_log_suffixes
+            )
+        if isinstance(logs_cfg.get("forbid_json_log_dumps"), bool):
+            forbid_json_log_dumps = logs_cfg["forbid_json_log_dumps"]
+        elif isinstance(logs_cfg.get("forbid_json_dumps"), bool):
+            forbid_json_log_dumps = logs_cfg["forbid_json_dumps"]
+        elif isinstance(logs_cfg.get("forbid_json_logs"), bool):
+            forbid_json_log_dumps = logs_cfg["forbid_json_logs"]
+        if "allowed_suffixes" in logs_cfg:
+            allowed_log_suffixes = _normalize_manifest_suffixes(
+                logs_cfg["allowed_suffixes"], allowed_log_suffixes
+            )
+        elif "allowed_log_suffixes" in logs_cfg:
+            allowed_log_suffixes = _normalize_manifest_suffixes(
+                logs_cfg["allowed_log_suffixes"], allowed_log_suffixes
+            )
+
+    for key in ("experiment", "budget"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict):
+            raw_h = sec.get("min_budget_hours", sec.get("min_hours"))
+            if isinstance(raw_h, (int, float)) and not isinstance(raw_h, bool) and float(raw_h) >= 0.0:
+                min_budget_hours = float(raw_h)
+            raw_i = sec.get("min_iterations", sec.get("min_steps"))
+            if isinstance(raw_i, int) and not isinstance(raw_i, bool) and raw_i >= 0:
+                min_iterations = raw_i
+
+    for key in ("experiment", "research", "evidence"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict):
+            if isinstance(sec.get("mixed_research_mode"), bool):
+                mixed_research_mode = sec["mixed_research_mode"]
+            raw_ext = sec.get("min_external_sources")
+            if isinstance(raw_ext, int) and not isinstance(raw_ext, bool) and raw_ext >= 0:
+                min_external_sources = raw_ext
+            raw_int = sec.get("min_internal_sources")
+            if isinstance(raw_int, int) and not isinstance(raw_int, bool) and raw_int >= 0:
+                min_internal_sources = raw_int
+            raw_esh = sec.get("min_external_share")
+            if isinstance(raw_esh, (int, float)) and not isinstance(raw_esh, bool) and 0.0 <= float(raw_esh) <= 1.0:
+                min_external_share = float(raw_esh)
+            raw_ish = sec.get("min_internal_share")
+            if isinstance(raw_ish, (int, float)) and not isinstance(raw_ish, bool) and 0.0 <= float(raw_ish) <= 1.0:
+                min_internal_share = float(raw_ish)
+            raw_msh = sec.get("min_measured_grade_share")
+            if isinstance(raw_msh, (int, float)) and not isinstance(raw_msh, bool) and 0.0 <= float(raw_msh) <= 1.0:
+                min_measured_grade_share = float(raw_msh)
+
+    deltas_cfg = manifest.get("deltas")
+    if isinstance(deltas_cfg, dict) and isinstance(deltas_cfg.get("allow_unpaired_deltas"), bool):
+        allow_unpaired_deltas = deltas_cfg["allow_unpaired_deltas"]
+
+    if strict_reader_override is not None:
+        strict_reader = strict_reader_override
+
+    return ReportConfig(
+        strict_reader=strict_reader,
+        require_provenance_sources=require_provenance_sources,
+        clock_skew_tolerance_seconds=clock_skew_tolerance_seconds,
+        forbidden_log_suffixes=forbidden_log_suffixes,
+        allowed_log_suffixes=allowed_log_suffixes,
+        forbid_json_log_dumps=forbid_json_log_dumps,
+        min_budget_hours=min_budget_hours,
+        min_iterations=min_iterations,
+        mixed_research_mode=mixed_research_mode,
+        min_external_share=min_external_share,
+        min_internal_share=min_internal_share,
+        min_external_sources=min_external_sources,
+        min_internal_sources=min_internal_sources,
+        min_measured_grade_share=min_measured_grade_share,
+        allow_unpaired_deltas=allow_unpaired_deltas,
     )
 
 
@@ -1360,8 +2533,10 @@ def audit_report(
     logs_dir: Path,
     repo_root: Path | None = None,
     manifest_path: Path | None = None,
+    config: EpistemicConfig | None = None,
+    strict_reader: bool | None = None,
 ) -> ReportAudit:
-    """Run all 7 preregistered experiment & report integrity checks."""
+    """Run all 12 triaged preregistered experiment & report integrity checks."""
     resolved_brief = brief_path.resolve()
     resolved_report = report_path.resolve()
     resolved_logs = logs_dir.resolve()
@@ -1371,10 +2546,29 @@ def audit_report(
     if manifest_path is not None and manifest_path.is_file():
         manifest = load_toml_text(manifest_path.read_text(encoding="utf-8"))
 
+    effective_config = config if config is not None else load_config(cwd=str(resolved_root))
+    cr_cfg = _resolve_check_report_settings(
+        effective_config.check_report,
+        effective_config.strict_reader,
+        manifest,
+        strict_reader,
+    )
+
     brief_text = resolved_brief.read_text(encoding="utf-8", errors="replace")
     report_text = resolved_report.read_text(encoding="utf-8", errors="replace")
     sections = parse_markdown_sections(report_text)
     tables = parse_markdown_tables(report_text)
+
+    prov_check, start_ts, end_ts = _check_provenance_sources(
+        brief_text,
+        report_text,
+        sections,
+        tables,
+        resolved_root,
+        resolved_report,
+        manifest,
+        cr_cfg,
+    )
 
     checks = (
         _check_answer_first(brief_text, report_text, sections, manifest),
@@ -1388,7 +2582,11 @@ def audit_report(
             manifest,
             manifest_path=manifest_path,
         ),
-        _check_paired_deltas_and_intervals(tables, sections),
+        _check_paired_deltas_and_intervals(
+            tables,
+            sections,
+            allow_unpaired_deltas=cr_cfg.allow_unpaired_deltas,
+        ),
         _check_cited_artifacts_exist(report_text, resolved_root, resolved_report, resolved_logs),
         _check_path_containment(
             resolved_root,
@@ -1398,6 +2596,29 @@ def audit_report(
             manifest_path,
             manifest,
         ),
+        prov_check,
+        _check_log_storage_hygiene(
+            resolved_logs,
+            resolved_brief,
+            resolved_report,
+            manifest_path,
+            cr_cfg,
+        ),
+        _check_early_stop_justification(
+            brief_text,
+            report_text,
+            sections,
+            manifest,
+            cr_cfg,
+            start_ts,
+            end_ts,
+        ),
+        _check_evidence_mix_balance(report_text, tables, cr_cfg),
+        _check_paired_quantities_in_deltas(
+            tables,
+            sections,
+            allow_unpaired_deltas=cr_cfg.allow_unpaired_deltas,
+        ),
     )
 
     return ReportAudit(
@@ -1406,6 +2627,7 @@ def audit_report(
         logs_dir=str(resolved_logs),
         repo_root=str(resolved_root),
         checks=checks,
+        strict_reader=cr_cfg.strict_reader,
     )
 
 
@@ -1419,20 +2641,25 @@ def _infer_repo_root(start: Path) -> Path:
 
 def format_report_audit(audit: ReportAudit) -> str:
     """Render a human-readable multi-line check-report summary."""
+    counts = audit.to_dict()["counts"]
     lines = [
         "Epistemic Hooks - Preregistered Report Audit",
         "--------------------------------------------",
-        f"Brief  : {audit.brief_path}",
-        f"Report : {audit.report_path}",
-        f"Logs   : {audit.logs_dir}",
-        f"Root   : {audit.repo_root}",
+        f"Brief        : {audit.brief_path}",
+        f"Report       : {audit.report_path}",
+        f"Logs         : {audit.logs_dir}",
+        f"Root         : {audit.repo_root}",
+        f"Strict reader: {audit.strict_reader}",
         "",
     ]
     for chk in audit.checks:
         lines.append(f"[{chk.status:12s}] {chk.name}: {chk.summary}")
         for ev in chk.evidence:
             lines.append(f"               - {ev}")
-    verdict = "PASS" if audit.passed else "FAIL"
+    verdict = "pass" if audit.passed else "fail"
     lines.append("")
-    lines.append(f"Overall: {verdict} (exit_code={audit.exit_code})")
+    lines.append(
+        f"Counts : pass={counts['pass']} fail={counts['fail']} needs_reader={counts['needs_reader']}"
+    )
+    lines.append(f"Overall: {verdict} (strict_reader={audit.strict_reader}, exit_code={audit.exit_code})")
     return "\n".join(lines)

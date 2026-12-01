@@ -76,7 +76,7 @@ When an assistant finishes a turn claiming `"There is no data in the table for r
 
 > **Loop-breakers & subagent isolation:** When `continuationActive: true` (Antigravity) or `stop_hook_active: true` (Claude Code), hooks return allow immediately (`{"decision": "allow"}` or `{}`). On Claude Code `SubagentStop`, only `agent_transcript_path` is read (never falling back to parent `transcript_path`).
 
-### 3. Standalone `check-report`: 7-Check Git-Preregistered Experiment Auditor
+### 3. Standalone `check-report`: 12-Check Triaged Git-Preregistered Experiment Auditor
 
 Validate experiment rigor locally or in CI with `epistemic-hooks check-report`:
 
@@ -86,7 +86,8 @@ epistemic-hooks check-report \
   --report experiments/cache-ablation/REPORT.md \
   --logs experiments/cache-ablation/logs \
   --root . \
-  --manifest examples/prereg-manifest.example.toml
+  --manifest examples/prereg-manifest.example.toml \
+  --strict-reader
 ```
 
 ---
@@ -167,13 +168,14 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 
 | Hook Event | Rule ID | Default Action | What It Checks |
 |---|---|---|---|
-| `PreToolUse` | `provenance.unverified_figure` | `advise` (`strict` -> `deny`) | Newly added decimal figures in governed docs exist in scanned session tool outputs/inputs (ignoring fenced code blocks, ISO dates, semver, git ranges, section headings, and pre-existing file figures). |
+| `PreToolUse` | `provenance.unverified_figure` | `advise` (`strict` -> `deny`) | Newly added decimal figures in governed docs exist in scanned session tool outputs/inputs across file-edit tools (`Append`/`replace_all`) and shell writers (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `python -c`, `cp`/`mv`), ignoring thinking blocks, code fences, inline backticks, ISO dates, semver, git ranges, section headings, and pre-existing file figures. |
+| `PreToolUse` & `Stop` | `epistemic.transcript_unreadable` | off (`strict_transcript: true` -> `deny`/`advise`/`block`) | When `strict_transcript` is enabled, flags missing, non-file, or corrupt transcripts (`deny` on strict `PreToolUse`, `advise` on non-strict `PreToolUse`, `block`/`continue` on `Stop`/`SubagentStop`). |
 | `PreToolUse` | `clock.future_timestamp` | `deny` | Newly added ISO-8601 timestamps outside fenced blocks do not exceed `now + max_clock_skew_seconds` (exempting `expires_on`, `expires_at`, `target_eta`, `deadline`, `until`, `reset`, `quota_resets`, `valid_until`). |
-| `PreToolUse` & `Stop` | `clock.placeholder_timestamp` | `deny` / `block` | Rejects placeholder wall-clock times (`14:2x`, `09:xx`) outside fenced code blocks. |
+| `PreToolUse` & `Stop` | `clock.placeholder_timestamp` | `deny` / `block` | Rejects placeholder wall-clock times (`14:2x`, `09:xx`) outside thinking blocks and fenced code blocks. |
 | `PreToolUse` & `Stop` | `citations.missing_path` | `deny` / `block` | Below `citation_sentinel` (`<!-- epistemic_citations -->`, or full governed doc if `""`), verifies Markdown links and backticked repo-relative paths exist inside `cwd`. |
-| `Stop` / `SubagentStop` | `claims.unqueried_absence` | `block` / `continue` | Blocks absence claims (`not in the data`, `no records for`, `unobservable`) unless a query tool/command ran in the current turn. |
+| `Stop` / `SubagentStop` | `claims.unqueried_absence` | `block` / `continue` | Blocks absence claims (`not in the data`, `no records for`, `unobservable`) outside thinking/code spans unless a non-write query tool/command ran in the current turn. |
 | `Stop` / `SubagentStop` | `claims.unqueried_recall` | `block` / `continue` | When `empirical_recall_patterns` is configured, blocks empirical recall prose lacking both a current-turn query and a source file citation. |
-| `Stop` / `SubagentStop` | `claims.unquoted_attribution` | `block` / `continue` | Blocks user/owner attribution claims lacking a verbatim quote (`"..."` or curly quotes of `>= 12` chars). |
+| `Stop` / `SubagentStop` | `claims.unquoted_attribution` | `block` / `continue` | Blocks user/owner attribution claims lacking a verbatim prose quote (`"..."` or curly quotes of `>= 12` chars outside inline code spans). |
 | `Stop` / `SubagentStop` | `claims.unreachable_without_routes` | `block` / `continue` | When `routes_ledger_heading` is configured, requires unreachable-route claims to cite that heading. |
 
 **Turn-level escape hatches** (parsed outside Markdown code spans from `lastUserInput` unioned with the transcript's latest human turn):
@@ -185,15 +187,20 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 
 ## Standalone `check-report` Validator (`prereg.py`)
 
-`epistemic-hooks check-report` runs 7 deterministic checks returning `PASS`, `FAIL`, or `NEEDS_REVIEW` with exact line numbers and commit SHAs (exit `0` when zero `FAIL`, `1` when `>= 1` `FAIL`, `2` on missing input):
+`epistemic-hooks check-report` runs 12 deterministic triaged checks returning `pass`, `fail`, or `needs_reader` with exact line numbers and commit SHAs (exit `0` when zero `fail` or zero non-`pass` under `--strict-reader`, `1` on audit failure, `2` on missing input):
 
 1. `answer_first`: opening section directly answers the brief's primary question before background/methods.
 2. `evidence_grades`: external source table rows carry valid evidence grades (`measured`, `argued`, `asserted`, or custom manifest grades).
 3. `baseline_reproduced`: baseline metric(s) declared in the brief or manifest appear to exact printed precision.
-4. `git_preregistration_order`: verifies via `git log --format=%H:%ct` and `git merge-base --is-ancestor` that every registration/hypothesis file was committed strictly before the output artifacts it predicts (`FAIL` if post-hoc, `NEEDS_REVIEW` if introduced in the same commit SHA).
-5. `paired_deltas_and_intervals`: every table reporting a delta/difference (`Δ`, `delta`, `diff`, `gap`) shows paired underlying quantities plus an uncertainty interval (`[lo, hi]`, `95% CI`, `SE`, `bootstrap`) or an explicit exact-count / non-resampled disclosure.
+4. `git_preregistration_order`: verifies via `git log --diff-filter=A --follow --format=%H:%ct` and `git merge-base --is-ancestor` that every registration/hypothesis file was finalized strictly before its output artifacts (`pass` on strict prior commit, `needs_reader` on same-commit introduction, `fail` on post-hoc commit or edit).
+5. `paired_deltas_and_intervals`: every table with a delta header (`delta`, `diff`, `difference`, `gap`, `lift`, `change`, `minus`, `Δ`) includes paired underlying columns (`fail` if missing without explicit documentation) and an uncertainty interval or exact-count/no-resample disclosure (`needs_reader` if omitted).
 6. `cited_artifacts_exist`: every cited script (`.py`, `.sh`) and log/table artifact exists on disk and (for scripts/text logs) is tracked in Git.
 7. `path_containment`: commits touching the experiment wrote nothing outside the declared brief, report, and logs directories.
+8. `provenance_sources`: verifies command invocation, git SHA, and valid start/end/report/commit timestamp ordering (`pass` when optional provenance is omitted, `needs_reader` when only one of start/end wall timestamps is recorded, `fail` on impossible clock ordering or missing required provenance).
+9. `log_storage_hygiene`: recursively audits `logs_dir` against `forbidden_log_suffixes` (default `.pkl`, `.pickle`, `.joblib`, `.dill`, plus `.json`/`.jsonl` when `forbid_json_logs` is enabled), optional `allowed_log_suffixes`, and `0`-byte artifacts (`needs_reader` when empty).
+10. `early_stop_justification`: checks declared `min_budget_hours` / `min_iterations` floors; if recorded usage stops below a floor, requires a closing early-stop section explaining compute invariance and addressing every open question from the brief or manifest.
+11. `evidence_mix_balance`: audits graded external sources against internal empirical tables/artifacts, enforcing `mixed_research_mode`, count/share minimums, and `min_measured_grade_share` (`needs_reader` if 100% of external sources are `asserted`).
+12. `paired_quantities_in_deltas`: validates table-level and row-level paired baseline/candidate numeric values on every reported delta row (`fail` on unpaired rows unless documented) and flags missing intervals without exact-count/no-resample notes (`needs_reader`).
 
 ---
 
@@ -201,18 +208,18 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 
 ### Measured Latency (`benchmarks/bench_epistemic.py`)
 
-Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond figures (`0.034 ms` p50 non-governed source edit passthrough; `0.215 ms` p50 Claude Code unqueried absence Stop block with governed-doc disk check; `0.222 ms` p50 Antigravity `256 KB` Stop claims; `0.217 ms` aggregate warm p50, `0.288 ms` p95, `0.315 ms` p99 across `2,000` calls; max workload p50 `0.283 ms`, p99 `0.347 ms`) apply to **warm in-process `epistemic_hooks.decide()`** calls, whereas standalone CLI hook invocations (`python3 ./hooks/epistemic_guard.py`, `114.282 ms` p50, `115.122 ms` p95, `115.708 ms` p99 across `20` cold runs) are dominated by cold Python interpreter process startup rather than guard evaluation:
+Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond figures (`0.035 ms` p50 non-governed source edit passthrough; `0.225 ms` p50 Claude Code unqueried absence Stop block with governed-doc disk check; `0.265 ms` p50 Antigravity `256 KB` Stop claims; `0.228 ms` aggregate warm p50, `0.301 ms` p95, `0.313 ms` p99 across `2,000` calls; max workload p50 `0.298 ms`, p99 `0.356 ms`) apply to **warm in-process `epistemic_hooks.decide()`** calls, whereas standalone CLI hook invocations (`python3 ./hooks/epistemic_guard.py`, `121.666 ms` p50, `122.574 ms` p95, `123.581 ms` p99 across `20` cold runs) are dominated by cold Python interpreter process startup rather than guard evaluation:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Calls |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.283 | 0.314 | 0.347 | 3,483 | 0 |
-| PreToolUse: provenance unverified deny (strict) | 334 | 0.219 | 0.241 | 0.273 | 4,513 | 0 |
-| PreToolUse: clock future skew + citations check | 333 | 0.131 | 0.144 | 0.175 | 7,493 | 0 |
-| PreToolUse: non-governed source edit passthrough | 333 | 0.034 | 0.040 | 0.056 | 28,704 | 0 |
-| Stop: Antigravity claims (`256 KB` transcript w/ query) | 333 | 0.222 | 0.274 | 0.314 | 4,372 | 0 |
-| Stop: Claude Code unqueried absence claim block | 333 | 0.215 | 0.241 | 0.268 | 4,581 | 0 |
-| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.217** | **0.288** | **0.315** | **5,336** | **0** |
-| Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 114.282 | 115.122 | 115.708 | 9 | 0 |
+| PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.298 | 0.313 | 0.356 | 3,326 | 0 |
+| PreToolUse: provenance unverified deny (strict) | 334 | 0.230 | 0.239 | 0.254 | 4,332 | 0 |
+| PreToolUse: clock future skew + citations check | 333 | 0.136 | 0.146 | 0.161 | 7,313 | 0 |
+| PreToolUse: non-governed source edit passthrough | 333 | 0.035 | 0.038 | 0.043 | 28,147 | 0 |
+| Stop: Antigravity claims (`256 KB` transcript w/ query) | 333 | 0.265 | 0.278 | 0.296 | 3,751 | 0 |
+| Stop: Claude Code unqueried absence claim block | 333 | 0.225 | 0.238 | 0.269 | 4,401 | 0 |
+| **Aggregate warm in-process (`decide()`)** | **2,000** | **0.228** | **0.301** | **0.313** | **5,008** | **0** |
+| Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 121.666 | 122.574 | 123.581 | 8 | 0 |
 
 ### Repository Layout
 
@@ -225,7 +232,7 @@ epistemic-hooks/
 ├── examples/             # Workspace epistemic.json and prereg-manifest.toml templates
 ├── assets/               # Pure-path SVG favicon, emblem logo, and 1280x640 OpenGraph card
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_epistemic.py)
-├── tests/                # 40 stdlib unittest tests covering provenance, claims, clock, prereg, adapters & hygiene
+├── tests/                # 54 stdlib unittest tests covering provenance, claims, clock, 12-check prereg, adapters & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hydration, wire contracts & benchmarks)
 ```
 

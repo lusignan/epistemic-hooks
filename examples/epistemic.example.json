@@ -14,6 +14,8 @@
   "max_clock_skew_seconds": 300,
   "transcript_scan_bytes": 524288,
   "transcript_max_rows": 4000,
+  "strict_transcript": false,
+  "strict_reader": false,
   "query_command_patterns": [
     "\\.parquet\\b",
     "\\.duckdb\\b",
@@ -57,5 +59,26 @@
     "empirical_recall": true,
     "attribution_quotes": true,
     "unreachable_routes": true
+  },
+  "check_report": {
+    "strict_reader": false,
+    "require_provenance_sources": false,
+    "clock_skew_tolerance_seconds": 0,
+    "forbidden_log_suffixes": [
+      ".pkl",
+      ".pickle",
+      ".joblib",
+      ".dill"
+    ],
+    "allowed_log_suffixes": [],
+    "forbid_json_log_dumps": false,
+    "min_budget_hours": 0.0,
+    "min_iterations": 0,
+    "mixed_research_mode": false,
+    "min_external_share": 0.0,
+    "min_internal_share": 0.0,
+    "min_external_sources": 0,
+    "min_measured_grade_share": 0.0,
+    "allow_unpaired_deltas": false
   }
 }

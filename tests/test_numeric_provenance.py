@@ -12,6 +12,7 @@ if str(_SRC_DIR) not in sys.path:
 
 from epistemic_hooks.adapters import decide, evaluate_payload  # noqa: E402
 from epistemic_hooks.config import EpistemicConfig  # noqa: E402
+from epistemic_hooks.provenance import extract_decimal_figures, extract_write_intents  # noqa: E402
 from epistemic_hooks.transcript import clear_transcript_cache, read_transcript  # noqa: E402
 from tests.helpers import write_jsonl  # noqa: E402
 
@@ -311,6 +312,93 @@ class TestNumericProvenance(unittest.TestCase):
             resp_multi = decide(multi_payload, cfg)
             self.assertEqual(resp_multi["hookSpecificOutput"]["permissionDecision"], "deny")
             self.assertIn("3.14", resp_multi["hookSpecificOutput"]["permissionDecisionReason"])
+
+    def test_inline_backticks_and_thinking_blocks_excluded_from_decimal_figures(self) -> None:
+        sample = (
+            "<thinking>Hypothetical latency 99.11 ms.</thinking>\n"
+            "Example threshold `0.75` and `12.34` in code span.\n"
+            "Measured p99: 42.50 ms.\n"
+        )
+        self.assertEqual(extract_decimal_figures(sample), ("42.50",))
+        self.assertEqual(extract_decimal_figures(sample, include_inline_code=True), ("0.75", "12.34", "42.50"))
+
+    def test_append_multi_occurrence_and_hardened_shell_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            (ws / "STATUS.md").write_text(
+                "row_a: 1.50\nrow_b: 1.50\n<!-- epistemic_citations -->\n",
+                encoding="utf-8",
+            )
+            (ws / "draft.txt").write_text("Copied p99 latency: 81.25 ms.\n", encoding="utf-8")
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [{"step_index": 1, "type": "USER_INPUT", "content": "Update STATUS.md"}],
+            )
+            cfg = EpistemicConfig(provenance_mode="strict")
+
+            # 1. write_file Append=True preserves existing content in full_candidate_text
+            intents_append = extract_write_intents(
+                "write_file",
+                {"Path": "STATUS.md", "Content": "appended: 61.20\n", "Append": True},
+                cfg,
+                cwd=str(ws),
+            )
+            self.assertEqual(len(intents_append), 1)
+            self.assertIn("row_a: 1.50", intents_append[0].full_candidate_text)
+            self.assertIn("appended: 61.20", intents_append[0].full_candidate_text)
+            self.assertEqual(intents_append[0].added_text, "appended: 61.20\n")
+
+            # 2. edit_file & Edit(replace_all=True) replace all occurrences
+            intents_ef = extract_write_intents(
+                "edit_file",
+                {"Path": "STATUS.md", "Target": "1.50", "Replacement": "2.75"},
+                cfg,
+                cwd=str(ws),
+            )
+            self.assertEqual(intents_ef[0].full_candidate_text.count("2.75"), 2)
+
+            intents_cc_all = extract_write_intents(
+                "Edit",
+                {"file_path": "STATUS.md", "old_string": "1.50", "new_string": "2.75", "replace_all": True},
+                cfg,
+                cwd=str(ws),
+            )
+            self.assertEqual(intents_cc_all[0].full_candidate_text.count("2.75"), 2)
+
+            # 3. Shell tee -a, sed -i, perl -i, python3 -c, cp
+            shell_cases = [
+                ('echo "latency: 44.10" | tee -a STATUS.md', "44.10"),
+                ("sed -i '' 's/1.50/33.80/g' STATUS.md", "33.80"),
+                ("perl -pi -e 's/1.50/22.90/g' STATUS.md", "22.90"),
+                ("perl -i -pe 's/1.50/24.70/g' STATUS.md", "24.70"),
+                ("perl -pie 's/1.50/25.80/g' STATUS.md", "25.80"),
+                ("perl -i.bak -pe 's/1.50/26.90/g' STATUS.md", "26.90"),
+                ('python3 -c \'from pathlib import Path; Path("STATUS.md").write_text("p99: 71.40\\n")\'', "71.40"),
+                ('python3 -c \'open("STATUS.md", "a").write("p95: 66.30\\n")\'', "66.30"),
+                ("cp draft.txt STATUS.md", "81.25"),
+            ]
+            for cmd, expected_fig in shell_cases:
+                resp = decide(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(ws),
+                        "transcript_path": str(tr),
+                        "tool_name": "Bash",
+                        "tool_input": {"command": cmd},
+                    },
+                    cfg,
+                )
+                self.assertEqual(
+                    resp["hookSpecificOutput"]["permissionDecision"],
+                    "deny",
+                    msg=f"Failed to catch shell write: {cmd}",
+                )
+                self.assertIn(
+                    expected_fig,
+                    resp["hookSpecificOutput"]["permissionDecisionReason"],
+                    msg=f"Expected figure {expected_fig} for command: {cmd}",
+                )
 
 
 if __name__ == "__main__":

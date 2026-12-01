@@ -6,9 +6,18 @@ allowed_write_paths = [
   "experiments/redis-l2-prefetch",
   "logs/redis-l2-prefetch",
 ]
+open_questions = [
+  "Does memory overhead stay below 15% under peak fan-out?",
+]
 
 [evidence]
 valid_grades = ["measured", "argued", "asserted"]
+mixed_research_mode = false
+min_external_sources = 0
+min_internal_sources = 1
+min_external_share = 0.0
+min_internal_share = 0.0
+min_measured_grade_share = 0.0
 
 [git]
 registration_globs = [
@@ -16,3 +25,19 @@ registration_globs = [
   "hypothes*",
   "prereg*",
 ]
+
+[provenance]
+enabled = true
+required = false
+
+[logs]
+forbidden_suffixes = [".pkl", ".pickle", ".joblib", ".dill"]
+forbid_json_logs = false
+allowed_suffixes = []
+
+[budget]
+min_budget_hours = 0.0
+min_iterations = 0
+
+[deltas]
+allow_unpaired_deltas = false

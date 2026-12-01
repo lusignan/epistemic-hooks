@@ -15,6 +15,16 @@ _BG_TASK_DONE_RE = re.compile(
 )
 _FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _INLINE_CODE_RE = re.compile(r"(`+)([^`\n]+?)\1")
+_THINKING_BLOCK_RE = re.compile(
+    r"<(thinking|thought|thoughts|antThinking|antml:thinking|redacted_thinking)\b[^>]*>.*?</\1>",
+    re.IGNORECASE | re.DOTALL,
+)
+_EXCLUDED_THINKING_KEYS: frozenset[str] = frozenset(
+    {"thinking", "thought", "thoughts", "reasoning", "reasoning_content"}
+)
+_EXCLUDED_THINKING_BLOCK_TYPES: frozenset[str] = frozenset(
+    {"thinking", "redacted_thinking", "thought", "reasoning"}
+)
 
 _ANTIGRAVITY_ROW_TYPES: frozenset[str] = frozenset(
     {
@@ -57,9 +67,23 @@ class TranscriptSnapshot:
     turns: tuple[NormalizedTurn, ...] = ()
     hydrated_steps: tuple[int, ...] = ()
     evidence_joined: str = ""
+    unreadable_reason: str = ""
+
+    @property
+    def unreadable(self) -> bool:
+        return bool(self.unreadable_reason)
+
+    @property
+    def read_error(self) -> str:
+        return self.unreadable_reason
 
     @classmethod
-    def empty(cls, path: str = "") -> TranscriptSnapshot:
+    def empty(
+        cls,
+        path: str = "",
+        *,
+        unreadable_reason: str = "",
+    ) -> TranscriptSnapshot:
         return cls(
             path=path,
             evidence_blobs=(),
@@ -69,11 +93,13 @@ class TranscriptSnapshot:
             turns=(),
             hydrated_steps=(),
             evidence_joined="",
+            unreadable_reason=unreadable_reason,
         )
 
     def with_last_assistant_message(self, message: str) -> TranscriptSnapshot:
         """Append last_assistant_message if non-empty and not already captured."""
-        trimmed = message.strip()
+        cleaned = strip_thinking_blocks(message)
+        trimmed = cleaned.strip()
         if not trimmed:
             return self
         for existing in self.current_turn_assistant_texts:
@@ -82,18 +108,63 @@ class TranscriptSnapshot:
         return TranscriptSnapshot(
             path=self.path,
             evidence_blobs=self.evidence_blobs,
-            current_turn_assistant_texts=(*self.current_turn_assistant_texts, message),
+            current_turn_assistant_texts=(*self.current_turn_assistant_texts, cleaned),
             current_turn_tool_calls=self.current_turn_tool_calls,
             latest_user_input=self.latest_user_input,
             turns=self.turns,
             hydrated_steps=self.hydrated_steps,
             evidence_joined=self.evidence_joined,
+            unreadable_reason=self.unreadable_reason,
         )
 
 
 def clear_transcript_cache() -> None:
     """Clear the 8-entry in-process transcript snapshot cache."""
     _SNAPSHOT_CACHE.clear()
+
+
+def strip_thinking_blocks(text: str) -> str:
+    """Remove XML-style thinking blocks outside fenced code blocks while preserving line numbers."""
+    if "<" not in text:
+        return text
+    if "```" not in text and "~~~" not in text:
+        return _THINKING_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+
+    lines = text.splitlines(keepends=True)
+    parts: list[str] = []
+    prose_buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+
+    def _flush_prose() -> None:
+        if prose_buf:
+            chunk = "".join(prose_buf)
+            parts.append(
+                _THINKING_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), chunk)
+            )
+            prose_buf.clear()
+
+    for line in lines:
+        raw_line = line.rstrip("\r\n")
+        if not fence_char:
+            match = _FENCE_OPEN_RE.match(raw_line)
+            if match:
+                _flush_prose()
+                marker = match.group(1)
+                fence_char = marker[0]
+                fence_len = len(marker)
+                parts.append(line)
+            else:
+                prose_buf.append(line)
+        else:
+            parts.append(line)
+            stripped = raw_line.strip()
+            if len(stripped) >= fence_len and all(ch == fence_char for ch in stripped):
+                fence_char = ""
+                fence_len = 0
+
+    _flush_prose()
+    return "".join(parts)
 
 
 def strip_fenced_code_blocks(text: str) -> str:
@@ -134,8 +205,8 @@ def strip_inline_code_spans(text: str) -> str:
 
 
 def strip_code_spans(text: str) -> str:
-    """Strip both fenced code blocks and inline code spans."""
-    return strip_inline_code_spans(strip_fenced_code_blocks(text))
+    """Strip fenced code blocks, thinking blocks, and inline code spans."""
+    return strip_inline_code_spans(strip_thinking_blocks(strip_fenced_code_blocks(text)))
 
 
 def _serialize_value(val: Any) -> str:
@@ -163,10 +234,10 @@ def _extract_text_fragments(val: Any, exclude_keys: frozenset[str] = frozenset()
         return out
     if isinstance(val, dict):
         btype = str(val.get("type") or "").lower()
-        if btype in ("thinking", "redacted_thinking"):
+        if btype in _EXCLUDED_THINKING_BLOCK_TYPES or val.get("thought") is True:
             return out
         for key, subval in val.items():
-            if key in exclude_keys:
+            if key in exclude_keys or key in _EXCLUDED_THINKING_KEYS:
                 continue
             if key in ("text", "content", "output", "result", "stdout", "stderr", "response", "message"):
                 out.extend(_extract_text_fragments(subval, exclude_keys=exclude_keys))
@@ -200,7 +271,7 @@ def _extract_antigravity_tool_calls(row: dict[str, Any]) -> list[tuple[str, str]
     return calls
 
 
-def _read_tail_jsonl(path: Path, scan_bytes: int, max_rows: int) -> list[dict[str, Any]]:
+def _read_tail_jsonl(path: Path, scan_bytes: int, max_rows: int) -> tuple[list[dict[str, Any]], str]:
     try:
         with path.open("rb") as fh:
             st = os.fstat(fh.fileno())
@@ -208,8 +279,8 @@ def _read_tail_jsonl(path: Path, scan_bytes: int, max_rows: int) -> list[dict[st
                 fh.seek(st.st_size - scan_bytes)
                 fh.readline()
             raw_bytes = fh.read()
-    except OSError:
-        return []
+    except OSError as exc:
+        return [], f"Failed to read transcript file: {exc}"
 
     raw_lines = [ln for ln in raw_bytes.splitlines() if ln.strip()]
     if len(raw_lines) > max_rows:
@@ -224,7 +295,10 @@ def _read_tail_jsonl(path: Path, scan_bytes: int, max_rows: int) -> list[dict[st
             continue
         if isinstance(obj, dict):
             rows.append(obj)
-    return rows
+
+    if raw_lines and not rows:
+        return [], "Transcript file contains non-empty lines but zero valid JSON object rows."
+    return rows, ""
 
 
 def _hydrate_antigravity_rows(
@@ -329,10 +403,10 @@ def _parse_rows(
             if rtype == "PLANNER_RESPONSE":
                 prose_parts = _extract_text_fragments(
                     row.get("content", row.get("text", row.get("response"))),
-                    exclude_keys=frozenset({"thinking", "thought", "thoughts"}),
+                    exclude_keys=_EXCLUDED_THINKING_KEYS,
                 )
-                prose = "\n".join(p for p in prose_parts if p)
-                if prose:
+                prose = strip_thinking_blocks("\n".join(p for p in prose_parts if p))
+                if prose.strip():
                     current_turn_assistant_texts.append(prose)
 
                 calls = _extract_antigravity_tool_calls(row)
@@ -497,6 +571,8 @@ def _parse_rows(
                             prose_items.append(block)
                     elif isinstance(block, dict):
                         btype = str(block.get("type") or "").lower()
+                        if btype in _EXCLUDED_THINKING_BLOCK_TYPES or block.get("thought") is True:
+                            continue
                         if btype == "text":
                             txt = str(block.get("text") or "")
                             if txt:
@@ -510,9 +586,8 @@ def _parse_rows(
                                 if targs:
                                     evidence_blobs.append(targs)
                                     call_ev.append(targs)
-                        # Skip thinking / redacted_thinking blocks completely.
-            prose_joined = "\n".join(prose_items)
-            if prose_joined:
+            prose_joined = strip_thinking_blocks("\n".join(prose_items))
+            if prose_joined.strip():
                 current_turn_assistant_texts.append(prose_joined)
             turns.append(
                 NormalizedTurn(
@@ -566,10 +641,17 @@ def read_transcript(
     try:
         resolved = path.resolve()
         st = resolved.stat()
-    except OSError:
-        return TranscriptSnapshot.empty(transcript_path).with_last_assistant_message(
-            last_assistant_message
-        )
+    except OSError as exc:
+        return TranscriptSnapshot.empty(
+            transcript_path,
+            unreadable_reason=f"Cannot access transcript '{transcript_path}': {exc}",
+        ).with_last_assistant_message(last_assistant_message)
+
+    if not resolved.is_file():
+        return TranscriptSnapshot.empty(
+            str(resolved),
+            unreadable_reason=f"Transcript path is not a regular file: {resolved}",
+        ).with_last_assistant_message(last_assistant_message)
 
     full_path = resolved.parent / "transcript_full.jsonl"
     use_full = resolved.name == "transcript.jsonl" and full_path.is_file()
@@ -600,7 +682,13 @@ def read_transcript(
         _SNAPSHOT_CACHE.move_to_end(cache_key)
         return cached.with_last_assistant_message(last_assistant_message)
 
-    rows = _read_tail_jsonl(resolved, scan_bytes=scan_bytes, max_rows=max_rows)
+    rows, read_error = _read_tail_jsonl(resolved, scan_bytes=scan_bytes, max_rows=max_rows)
+    if read_error:
+        return TranscriptSnapshot.empty(
+            str(resolved),
+            unreadable_reason=read_error,
+        ).with_last_assistant_message(last_assistant_message)
+
     hydrated_steps: tuple[int, ...] = ()
     if use_full and rows:
         rows, hydrated_steps = _hydrate_antigravity_rows(rows, full_path)
