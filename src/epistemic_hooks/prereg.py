@@ -1366,11 +1366,22 @@ def _check_path_containment(
     except ValueError:
         pass
 
+    def _normalize_repo_rel_path(raw_path: str) -> str:
+        norm = raw_path.strip().replace("\\", "/")
+        while True:
+            if norm.startswith("./"):
+                norm = norm[2:]
+            elif norm.startswith("/"):
+                norm = norm[1:]
+            else:
+                break
+        return norm.rstrip("/")
+
     exp = manifest.get("experiment")
     if isinstance(exp, dict) and isinstance(exp.get("allowed_write_paths"), list):
         for raw_p in exp["allowed_write_paths"]:
             if isinstance(raw_p, str) and raw_p.strip():
-                norm = raw_p.strip().replace("\\", "/").strip("/")
+                norm = _normalize_repo_rel_path(raw_p)
                 if norm and norm != "." and norm not in allowed_dirs:
                     allowed_dirs.append(norm)
 
@@ -1393,7 +1404,7 @@ def _check_path_containment(
         )
 
     def _is_allowed(rel_path: str) -> bool:
-        norm = rel_path.replace("\\", "/").lstrip("./")
+        norm = _normalize_repo_rel_path(rel_path)
         if norm in allowed_exact_files:
             return True
         return any(norm == d or norm.startswith(d + "/") for d in allowed_dirs)

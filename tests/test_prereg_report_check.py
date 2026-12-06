@@ -1100,6 +1100,109 @@ class TestPreregReportCheck(unittest.TestCase):
             self.assertEqual(by_dup["paired_deltas_and_intervals"].status, "needs_reader")
             self.assertEqual(by_dup["paired_quantities_in_deltas"].status, "needs_reader")
 
+    def test_path_containment_preserves_leading_dot_on_hidden_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_git_repo(root / "repo")
+            exp_dir = repo / "experiments" / "cache"
+            logs_dir = exp_dir / "logs"
+            exp_dir.mkdir(parents=True)
+
+            manifest = exp_dir / "scope_manifest.toml"
+            manifest.write_text(
+                '[experiment]\n'
+                'allowed_write_paths = [\n'
+                '    ".agents/skills/research-loop/SKILL.md",\n'
+                '    "./.claude/settings.json",\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            brief = exp_dir / "hypothesis.md"
+            brief.write_text(_valid_brief(), encoding="utf-8")
+            (exp_dir / "run_eval.py").write_text("print('ok')\n", encoding="utf-8")
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "prereg: lock brief and manifest")
+
+            # Commit touching declared hidden dot-directory paths must pass containment
+            skill_file = repo / ".agents" / "skills" / "research-loop" / "SKILL.md"
+            skill_file.parent.mkdir(parents=True, exist_ok=True)
+            skill_file.write_text("# Skill\n", encoding="utf-8")
+            claude_cfg = repo / ".claude" / "settings.json"
+            claude_cfg.parent.mkdir(parents=True, exist_ok=True)
+            claude_cfg.write_text('{"hooks": {}}\n', encoding="utf-8")
+
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "results.json").write_text('{"p99_ms": 104.2}\n', encoding="utf-8")
+            report = exp_dir / "REPORT.md"
+            report.write_text(_valid_report(), encoding="utf-8")
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "eval: report with declared hidden paths")
+
+            audit_ok = audit_report(
+                brief_path=brief,
+                report_path=report,
+                logs_dir=logs_dir,
+                repo_root=repo,
+                manifest_path=manifest,
+            )
+            by_ok = {c.name: c for c in audit_ok.checks}
+            self.assertEqual(
+                by_ok["path_containment"].status,
+                "pass",
+                msg=str(by_ok["path_containment"]),
+            )
+
+            # An undeclared hidden dot-directory path must fail containment
+            undeclared_hidden = repo / ".github" / "workflows" / "ci.yml"
+            undeclared_hidden.parent.mkdir(parents=True, exist_ok=True)
+            undeclared_hidden.write_text("name: ci\n", encoding="utf-8")
+            report.write_text(_valid_report() + "\n", encoding="utf-8")
+            run_git(repo, "add", ".")
+            run_git(repo, "commit", "-m", "eval: touch undeclared hidden path")
+
+            audit_bad = audit_report(
+                brief_path=brief,
+                report_path=report,
+                logs_dir=logs_dir,
+                repo_root=repo,
+                manifest_path=manifest,
+            )
+            by_bad = {c.name: c for c in audit_bad.checks}
+            self.assertEqual(
+                by_bad["path_containment"].status,
+                "fail",
+                msg=str(by_bad["path_containment"]),
+            )
+            self.assertTrue(
+                any(".github/workflows/ci.yml" in ev for ev in by_bad["path_containment"].evidence),
+                msg=str(by_bad["path_containment"].evidence),
+            )
+
+            # Dotless manifest entry must not falsely match hidden dot-directory file
+            dotless_manifest = exp_dir / "dotless_manifest.toml"
+            dotless_manifest.write_text(
+                '[experiment]\n'
+                'allowed_write_paths = [\n'
+                '    "agents/skills/research-loop/SKILL.md",\n'
+                '    "claude/settings.json",\n'
+                '    ".github/workflows/ci.yml",\n'
+                ']\n',
+                encoding="utf-8",
+            )
+            audit_dotless = audit_report(
+                brief_path=brief,
+                report_path=report,
+                logs_dir=logs_dir,
+                repo_root=repo,
+                manifest_path=dotless_manifest,
+            )
+            by_dotless = {c.name: c for c in audit_dotless.checks}
+            self.assertEqual(
+                by_dotless["path_containment"].status,
+                "fail",
+                msg=str(by_dotless["path_containment"]),
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
