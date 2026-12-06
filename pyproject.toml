@@ -5,20 +5,21 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "epistemic-hooks"
 version = "0.2.0"
-description = "Zero-dependency PreToolUse/PostToolUse/Stop epistemic verification hooks, holdout data vault lock, monotonic trial counter, and Git-preregistered report auditor for Claude Code, Google Antigravity, and Gemini CLI (0 LLM calls, pure Python stdlib)."
+description = "PreToolUse holdout-vault locks, session decimal/citation provenance checks, deflated trial hurdles & 15-check Git ancestry eval auditor"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
-    "antigravity",
+    "ai-agents",
+    "llm-evals",
+    "ai-evaluation",
+    "provenance",
     "claude-code",
     "gemini-cli",
-    "epistemic-verification",
-    "provenance",
-    "preregistration",
-    "hooks",
-    "agent-reliability",
+    "antigravity",
+    "zero-dependencies",
+    "developer-tools",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",

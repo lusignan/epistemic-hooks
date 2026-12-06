@@ -2,7 +2,7 @@
   <a href="#readme"><img alt="epistemic-hooks" src="assets/logo.svg" height="96"></a>
 </p>
 
-**Zero-dependency, deterministic `PreToolUse` / `PostToolUse` / `Stop` / `SubagentStop` epistemic verification hooks, holdout data vault lock, monotonic trial counter, and Git-preregistered experiment report auditor for Claude Code, Google Antigravity, and Gemini CLI (`0` LLM calls, pure Python 3.9+ stdlib).**
+Coding and research agents routinely invent rounded decimals in status docs, read holdout validation splits during exploratory tuning, run uncounted trials until random noise clears a fixed threshold, or claim data is absent without running a query. **`epistemic-hooks`** is a zero-dependency Python 3.9+ stdlib `PreToolUse` / `PostToolUse` / `Stop` / `SubagentStop` (`BeforeTool` / `AfterTool`) control plane enforcing holdout-leak prevention, session numeric/citation provenance verification, anti-noise evaluation guardrails (deflated `z`-hurdles), and 15-check Git ancestry report auditing at **`0.228 ms` warm p50** and **`0` LLM calls**.
 
 <p align="left">
   <a href="https://github.com/lusignan/epistemic-hooks/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/epistemic-hooks/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -12,15 +12,15 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
 </p>
 
-Coding and research agents routinely invent rounded metrics when updating status docs, claim a column or log event is "not in the data" without running a query, paraphrase user instructions without quoting them, or commit hypotheses *after* seeing evaluation outputs. `epistemic-hooks` closes those failure modes deterministically at hook boundaries and in CI with zero third-party packages and zero LLM token cost.
+Unlike prompt-based self-assessment frameworks or LLM-as-a-judge evaluators that spend extra model tokens asking another stochastic model to grade claims, `epistemic-hooks` checks hard mechanical evidence deterministically: raw session tool stdout in JSONL transcripts, canonicalized filesystem paths, atomic single-use holdout unlock receipts, `git reset`-proof trial ledgers, and Git commit ancestry DAGs.
 
 ---
 
-## How It Works (Deterministic, `0` LLM Calls)
+## How It Works (Deterministic Tool-Lifecycle Interception, `0` LLM Calls)
 
 Every hook invocation reads one JSON event from `stdin`, checks the active write or assistant turn against primary session tool evidence and workspace state, and emits one deterministic JSON decision on `stdout`.
 
-### 1. `PreToolUse`: Numeric Provenance, Clock Sanity & Citation Gates
+### 1. `PreToolUse`: Numeric Provenance, Clock Sanity & Citation Verification
 
 When an agent edits a governed document (`STATUS.md`, `DECISIONS.md`, `REPORT.md`, `docs/**/*.md`) and inserts a newly measured decimal figure (for example `88.19` ms) that never appeared in any tool output in the session transcript, `epistemic-hooks` flags or blocks the write before it lands on disk:
 
@@ -76,12 +76,12 @@ When an assistant finishes a turn claiming `"There is no data in the table for r
 
 > **Loop-breakers & subagent isolation:** When `continuationActive: true` (Antigravity) or `stop_hook_active: true` (Claude Code), hooks return allow immediately (`{"decision": "allow"}` or `{}`). On Claude Code `SubagentStop`, only `agent_transcript_path` is read (never falling back to parent `transcript_path`).
 
-### 3. Holdout Data Vault Lock & `git reset`-Proof Monotonic Trial Counter (`v0.2.0`)
+### 3. Holdout-Leak Prevention & Anti-Noise Trial Accounting (`v0.2.0`)
 
 Protect holdout datasets from exploratory peeking and track every cumulative evaluation trial `K` outside `git reset` scope (configured via `.agents/epistemic.toml`, `.agents/epistemic.json`, or `pyproject.toml` `[tool.epistemic-hooks]`):
 
 - **Holdout Data Vault Lock (`vault.holdout_access_denied`):** On `PreToolUse` / `BeforeTool`, read/search/edit tools and shell commands targeting canonicalized paths (`posixpath.normpath`, blocking `docs/../vault/...` escapes) matching `vault_globs` are denied unless `[allow-vault-read]` is present or an unconsumed unlock receipt exists at `<cwd>/<vault_unlock_receipt>`. Single-use receipts (`--single-use`) are atomically marked `"consumed": true` on first authorized access.
-- **Monotonic Trial Counter & Deflated Hurdle (`record-trial`, `unlock-vault`):** On `PostToolUse` / `AfterTool`, shell commands matching `eval_command_patterns` atomically append `{"trial_index": k, "timestamp_utc": ..., "cmd_sha256": ...}` to `.agents/state/epistemic_trials.jsonl`.
+- **Monotonic Trial Ledger & Anti-Noise Deflated Hurdle (`record-trial`, `unlock-vault`):** On `PostToolUse` / `AfterTool`, shell commands matching `eval_command_patterns` atomically append `{"trial_index": k, "timestamp_utc": ..., "cmd_sha256": ...}` to `.agents/state/epistemic_trials.jsonl`.
 
 ```bash
 epistemic-hooks record-trial --label "ablation-3" --metric "0.842" --status keep
@@ -178,14 +178,47 @@ PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness gemini-cl
 }
 ```
 
-### 4. Install in Google Antigravity (`~/.gemini/config/plugins/epistemic-hooks`)
+### 4. Register in Google Antigravity or Gemini CLI
+
+**Google Antigravity:** Clone into `~/.gemini/config/plugins/epistemic-hooks`. Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `skills/preregistered-eval/SKILL.md` with zero external dependencies:
 
 ```bash
 git clone https://github.com/lusignan/epistemic-hooks.git \
   ~/.gemini/config/plugins/epistemic-hooks
 ```
 
-Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `skills/preregistered-eval/SKILL.md` with zero external dependencies.
+**Gemini CLI (`.gemini/settings.json`):** Wire `hooks/epistemic_guard.py` into `BeforeTool` and `AfterTool`:
+
+```json
+{
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/epistemic-hooks/hooks/epistemic_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/epistemic-hooks/hooks/epistemic_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}
+```
 
 ---
 
@@ -235,11 +268,19 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 
 ---
 
+## Cloud CI/CD, JSONL Telemetry & MCP Interoperability
+
+- **Containerized CI/CD Ready:** Pure Python 3.9+ stdlib (`dependencies = []`, `mypy --strict` across `10` source modules) runs `epistemic-hooks check-report` identically inside `GitHub Actions`, `Azure DevOps`, and `Docker` pipelines with deterministic exit codes (`0` / `1` / `2`).
+- **JSONL Transcript Hydration & Trial Ledgers:** Tails compact `transcript.jsonl` files via an 8-entry LRU cache, hydrates Antigravity `truncated_fields` rows from sibling `transcript_full.jsonl`, and writes append-only `JSONL` trial records to `.agents/state/epistemic_trials.jsonl`.
+- **MCP Tool-Server Coexistence:** Governs file reads, searches, edits, and shell commands alongside `MCP` tool servers with zero network dependencies, either standalone via `hooks/epistemic_guard.py` or in-process via [`eutectic/hooks/suite_dispatch.py`](https://github.com/lusignan/eutectic/blob/main/hooks/suite_dispatch.py).
+
+---
+
 ## Latency Benchmarks & Development
 
 ### Measured Latency (`benchmarks/bench_epistemic.py`)
 
-Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond figures (`0.035 ms` p50 non-governed source edit passthrough; `0.225 ms` p50 Claude Code unqueried absence Stop block with governed-doc disk check; `0.265 ms` p50 Antigravity `256 KB` Stop claims; `0.228 ms` aggregate warm p50, `0.301 ms` p95, `0.313 ms` p99 across `2,000` calls; max workload p50 `0.298 ms`, p99 `0.356 ms`) apply to **warm in-process `epistemic_hooks.decide()`** calls, whereas standalone CLI hook invocations (`python3 ./hooks/epistemic_guard.py`, `121.666 ms` p50, `122.574 ms` p95, `123.581 ms` p99 across `20` cold runs) are dominated by cold Python interpreter process startup rather than guard evaluation:
+Measured on **Python 3.14.3 (`Darwin arm64`)**. Warm in-process `epistemic_hooks.decide()` aggregates **`0.228 ms` p50** (`0.301 ms` p95, **`0.313 ms` p99** across `2,000` calls; `72` unit tests, `8,875` `src/` LOC, `mypy --strict` pass, `0` LLM calls), whereas standalone CLI hook invocations (`python3 ./hooks/epistemic_guard.py`, `121.666 ms` p50, `122.574 ms` p95, `123.581 ms` p99 across `20` cold runs) are dominated by cold Python interpreter process startup rather than guard evaluation:
 
 | Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Calls |
 |---|---:|---:|---:|---:|---:|---:|
@@ -281,15 +322,15 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete module topol
 
 ---
 
-## Related Control-Plane Packages
+## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
-|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Role-separated multi-LLM alloy assignment, Layer-3 POLA & test locks, `Builder != Auditor` AST audit packets, cache hysteresis & pace-deficit quota state machine |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall circuit breaker, worktree port isolation & Dual-ETA clock |
-| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout data vault lock, monotonic trial counter + deflated z-hurdles, session numeric-provenance verification, query-first guards & 15-check Git-preregistered auditing |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index, anti-Goodhart test-integrity gate, LOC delta budget & detached `git worktree` trial-merge receipts |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard immutability guards |
+| Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) | Latency & Suite |
+|---|---|---|---|
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Asymmetric multi-model role routing, prefix-cache hysteresis, POLA sandboxes, `Builder != Auditor` AST audit packets & JSONL replay | `0.476 ms` p50 · `136` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol-graph diffing, mock-aware 1-hop test selection, anti-Goodhart test-integrity gate & detached `git worktree` trial merges | `<25 ms` gate (`4.05 ms` p50) · `36` tests |
+| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-vault locks, monotonic trial ledger + anti-noise deflated `z`-hurdles, session numeric/citation provenance & 15-check Git ancestry auditing | `0.228 ms` p50 · `72` tests |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU/RAM lease broker, live RSS watchdog, SHA-256 preflight gate, ratchet stall breaker & worktree port isolation | `0.240 ms` p50 · `41` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches, path-contained manifest checks & SHA-256 frozen-shard seals | `<15 ms` gate (`3.04 ms` hook p50) · `24` tests |
 
 ---
 
