@@ -4,6 +4,9 @@ from __future__ import annotations
 from .adapters import (
     ANTIGRAVITY_KEYS,
     CLAUDE_CODE_KEYS,
+    GEMINI_CLI_EVENTS,
+    READ_SEARCH_TOOLS,
+    VAULT_OVERRIDE_FLAGS,
     HookDecision,
     build_wire_response,
     decide,
@@ -11,6 +14,7 @@ from .adapters import (
     evaluate_payload,
     extract_turn_flags,
     fail_open_response,
+    write_vault_unlock_receipt,
 )
 from .claims import (
     ClaimViolation,
@@ -40,10 +44,12 @@ from .config import (
     EnabledGuards,
     EpistemicConfig,
     ReportConfig,
+    canonicalize_posix_path,
     compile_regex_tuple,
     glob_to_regex,
     load_config,
     matches_governed_doc,
+    matches_path_globs,
     normalize_rel_path,
 )
 from .prereg import (
@@ -52,12 +58,15 @@ from .prereg import (
     MarkdownSection,
     MarkdownTable,
     ReportAudit,
+    append_trial_record,
     audit_report,
+    compute_deflated_z_hurdle,
     format_report_audit,
     load_toml_text,
     parse_markdown_sections,
     parse_markdown_tables,
     parse_toml_subset,
+    read_trial_count,
 )
 from .provenance import (
     DECIMAL_FIGURE_RE,
@@ -81,7 +90,7 @@ from .transcript import (
     strip_thinking_blocks,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "ANTIGRAVITY_KEYS",
@@ -95,10 +104,13 @@ __all__ = [
     "DEFAULT_QUERY_TOOL_NAMES",
     "DEFAULT_SOURCE_CITATION_PATTERNS",
     "EDIT_WRITE_TOOLS",
+    "GEMINI_CLI_EVENTS",
+    "READ_SEARCH_TOOLS",
     "SHELL_COMMAND_TOOLS",
     "VALID_CHECK_STATUSES",
     "VALID_PROVENANCE_MODES",
     "VALID_STOP_SCAN_MODES",
+    "VAULT_OVERRIDE_FLAGS",
     "CheckReportConfig",
     "CheckResult",
     "ClaimViolation",
@@ -115,14 +127,17 @@ __all__ = [
     "ReportConfig",
     "TranscriptSnapshot",
     "__version__",
+    "append_trial_record",
     "audit_report",
     "build_wire_response",
+    "canonicalize_posix_path",
     "check_doc_citations",
     "check_future_timestamps",
     "check_numeric_provenance",
     "check_placeholder_timestamps",
     "clear_transcript_cache",
     "compile_regex_tuple",
+    "compute_deflated_z_hurdle",
     "decide",
     "detect_harness",
     "evaluate_payload",
@@ -137,12 +152,14 @@ __all__ = [
     "load_config",
     "load_toml_text",
     "matches_governed_doc",
+    "matches_path_globs",
     "normalize_rel_path",
     "parse_iso_timestamp",
     "parse_markdown_sections",
     "parse_markdown_tables",
     "parse_toml_subset",
     "read_transcript",
+    "read_trial_count",
     "strip_code_spans",
     "strip_fenced_code_blocks",
     "strip_inline_code_spans",
@@ -150,4 +167,5 @@ __all__ = [
     "text_has_source_citation",
     "text_has_verbatim_quote",
     "turn_has_query_evidence",
+    "write_vault_unlock_receipt",
 ]

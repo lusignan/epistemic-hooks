@@ -1,8 +1,8 @@
 {
   "name": "epistemic-hooks",
   "displayName": "Epistemic Hooks",
-  "version": "0.1.0",
-  "description": "Zero-dependency PreToolUse/Stop epistemic verification hooks (numeric provenance, clock sanity, citation checks, query-first claim guards) and Git-preregistered report auditing for Claude Code and Google Antigravity.",
+  "version": "0.2.0",
+  "description": "Zero-dependency PreToolUse/PostToolUse/Stop epistemic verification hooks (holdout data vault lock, monotonic trial counter, numeric provenance, clock sanity, citation checks, query-first claim guards) and Git-preregistered report auditing for Claude Code, Google Antigravity, and Gemini CLI.",
   "author": {
     "name": "Zac de Lusignan",
     "url": "https://github.com/lusignan"

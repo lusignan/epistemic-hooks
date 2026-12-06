@@ -99,12 +99,13 @@ class TestRepoHygiene(unittest.TestCase):
 
     def test_zero_em_dashes_across_all_files(self) -> None:
         em_dash = chr(0x2014)
+        en_dash = chr(0x2013)
         hits: list[str] = []
         for path in _iter_repo_files():
             text = path.read_text(encoding="utf-8", errors="replace")
-            if em_dash in text:
+            if em_dash in text or en_dash in text:
                 hits.append(path.relative_to(REPO_ROOT).as_posix())
-        self.assertEqual(hits, [], msg=f"Em-dash found in: {hits}")
+        self.assertEqual(hits, [], msg=f"Em/en-dash found in: {hits}")
 
     def test_valid_json_and_toml_manifests(self) -> None:
         json_files = [
@@ -131,12 +132,22 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("Stop", spec)
         self.assertNotIn("SubagentStop", spec)
 
-        # PreToolUse is grouped with matcher + hooks.
+        # PreToolUse is grouped with matcher + hooks and includes read/search tools.
         pre_entries = spec["PreToolUse"]
         self.assertIsInstance(pre_entries, list)
         self.assertGreaterEqual(len(pre_entries), 1)
         self.assertIn("matcher", pre_entries[0])
         self.assertIn("hooks", pre_entries[0])
+        for tok in ("Read", "Grep", "Glob", "read_file", "grep_search", "find_by_name", "list_dir"):
+            self.assertIn(tok, pre_entries[0]["matcher"])
+
+        # PostToolUse is grouped with shell matcher + hooks.
+        self.assertIn("PostToolUse", spec)
+        post_entries = spec["PostToolUse"]
+        self.assertIsInstance(post_entries, list)
+        self.assertGreaterEqual(len(post_entries), 1)
+        self.assertEqual(post_entries[0]["matcher"], "Bash|run_command|execute_command")
+        self.assertEqual(post_entries[0]["hooks"][0]["command"], "python3 ./hooks/epistemic_guard.py")
 
         # Stop is a flat handler array without matcher/hooks wrapper.
         stop_entries = spec["Stop"]
@@ -184,7 +195,18 @@ class TestRepoHygiene(unittest.TestCase):
             text = pyfile.read_text(encoding="utf-8")
             self.assertIn("from __future__ import annotations", text, msg=str(pyfile))
             self.assertNotIn("slots=True", text, msg=str(pyfile))
+            self.assertNotIn("datetime.UTC", text, msg=str(pyfile))
+            self.assertNotIn("dt.UTC", text, msg=str(pyfile))
             self.assertIsNone(isinstance_union_re.search(text), msg=str(pyfile))
+
+    def test_version_consistency_across_manifests(self) -> None:
+        from epistemic_hooks import __version__
+
+        pyproject = load_toml_text((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(__version__, "0.2.0")
+        self.assertEqual(pyproject["project"]["version"], __version__)
+        self.assertEqual(plugin["version"], __version__)
 
 
 if __name__ == "__main__":

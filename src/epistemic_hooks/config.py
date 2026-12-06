@@ -4,9 +4,11 @@ from __future__ import annotations
 import functools
 import json
 import os
+import posixpath
 import re
+import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -101,7 +103,12 @@ _KNOWN_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
         "source_citation_patterns",
         "require_owner_quotes_on_attribution",
         "routes_ledger_heading",
+        "vault_globs",
+        "vault_unlock_receipt",
+        "eval_command_patterns",
+        "trial_ledger_path",
         "enabled_guards",
+        "guards",
         "check_report",
     }
 )
@@ -115,6 +122,7 @@ _KNOWN_GUARD_KEYS: frozenset[str] = frozenset(
         "empirical_recall",
         "attribution_quotes",
         "unreachable_routes",
+        "holdout_vault",
     }
 )
 
@@ -136,7 +144,17 @@ _KNOWN_CHECK_REPORT_KEYS: frozenset[str] = frozenset(
         "min_internal_sources",
         "min_measured_grade_share",
         "allow_unpaired_deltas",
+        "trial_count",
+        "require_deflated_hurdle",
+        "hurdle_alpha",
+        "min_distinct_sources",
+        "temporal_cutoff_utc",
     }
+)
+
+_ISO_CUTOFF_HINT_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT))?)?$"
 )
 
 
@@ -151,6 +169,7 @@ class EnabledGuards:
     empirical_recall: bool = True
     attribution_quotes: bool = True
     unreachable_routes: bool = True
+    holdout_vault: bool = True
 
     def to_dict(self) -> dict[str, bool]:
         return {
@@ -161,6 +180,7 @@ class EnabledGuards:
             "empirical_recall": self.empirical_recall,
             "attribution_quotes": self.attribution_quotes,
             "unreachable_routes": self.unreachable_routes,
+            "holdout_vault": self.holdout_vault,
         }
 
 
@@ -183,6 +203,11 @@ class ReportConfig:
     min_internal_sources: int = 0
     min_measured_grade_share: float = 0.0
     allow_unpaired_deltas: bool = False
+    trial_count: int = 0
+    require_deflated_hurdle: bool = False
+    hurdle_alpha: float = 0.05
+    min_distinct_sources: int = 0
+    temporal_cutoff_utc: str = ""
 
     @property
     def forbid_json_logs(self) -> bool:
@@ -205,6 +230,11 @@ class ReportConfig:
             "min_internal_sources": self.min_internal_sources,
             "min_measured_grade_share": self.min_measured_grade_share,
             "allow_unpaired_deltas": self.allow_unpaired_deltas,
+            "trial_count": self.trial_count,
+            "require_deflated_hurdle": self.require_deflated_hurdle,
+            "hurdle_alpha": self.hurdle_alpha,
+            "min_distinct_sources": self.min_distinct_sources,
+            "temporal_cutoff_utc": self.temporal_cutoff_utc,
         }
 
 
@@ -236,11 +266,34 @@ class EpistemicConfig:
     source_citation_patterns: tuple[str, ...] = DEFAULT_SOURCE_CITATION_PATTERNS
     require_owner_quotes_on_attribution: bool = True
     routes_ledger_heading: str = ""
+    vault_globs: tuple[str, ...] = ()
+    vault_unlock_receipt: str = ".agents/state/vault_unlock.json"
+    eval_command_patterns: tuple[re.Pattern[str], ...] = ()
+    trial_ledger_path: str = ".agents/state/epistemic_trials.jsonl"
     enabled_guards: EnabledGuards = EnabledGuards()
     check_report: ReportConfig = ReportConfig()
     source: str = "defaults"
     sources: tuple[str, ...] = ("defaults",)
     config_warnings: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        raw_patterns: Sequence[Any] = self.eval_command_patterns
+        if any(isinstance(item, str) for item in raw_patterns):
+            compiled: list[re.Pattern[str]] = []
+            for item in raw_patterns:
+                if isinstance(item, re.Pattern):
+                    compiled.append(item)
+                elif isinstance(item, str):
+                    try:
+                        compiled.append(re.compile(item, re.IGNORECASE))
+                    except re.error:
+                        continue
+            object.__setattr__(self, "eval_command_patterns", tuple(compiled))
+
+    @property
+    def guards(self) -> EnabledGuards:
+        """Alias for enabled_guards."""
+        return self.enabled_guards
 
     @classmethod
     def default(cls) -> EpistemicConfig:
@@ -307,8 +360,30 @@ def compile_regex_tuple(
     return tuple(compiled)
 
 
+def canonicalize_posix_path(path_str: str) -> str:
+    """Canonicalize a path string using posixpath.normpath, collapsing dot segments."""
+    raw = path_str.strip()
+    if not raw:
+        return ""
+    norm = raw.replace("\\", "/")
+    drive = ""
+    if len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha():
+        drive = norm[:2]
+        norm = norm[2:] or "/"
+    collapsed = posixpath.normpath(norm)
+    if drive:
+        if not collapsed.startswith("/"):
+            collapsed = "/" + collapsed
+        return drive + collapsed
+    if collapsed == ".":
+        return "."
+    while collapsed.startswith("./"):
+        collapsed = collapsed[2:]
+    return collapsed
+
+
 def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
-    """Normalize a file path to POSIX style relative to cwd when possible.
+    """Normalize a file path to canonical POSIX style relative to cwd when possible.
 
     Returns (normalized_path, is_relative_to_cwd).
     """
@@ -322,13 +397,11 @@ def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
             base = Path(cwd).resolve()
             candidate = p.resolve() if p.is_absolute() else (base / p).resolve()
             rel = candidate.relative_to(base)
-            return rel.as_posix(), True
+            return canonicalize_posix_path(rel.as_posix()), True
         except (OSError, ValueError):
             pass
 
-    norm = raw.replace("\\", "/")
-    while norm.startswith("./"):
-        norm = norm[2:]
+    norm = canonicalize_posix_path(raw)
     is_abs = norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":")
     return norm, not is_abs
 
@@ -336,14 +409,76 @@ def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
 def _matches_any_glob(norm: str, is_rel: bool, globs: Sequence[str]) -> bool:
     if not globs:
         return False
-    if is_rel:
+    if is_rel and not norm.startswith("../") and norm != "..":
         return any(glob_to_regex(g).match(norm) is not None for g in globs)
 
-    # Absolute path outside cwd (or cwd not provided): check progressively shorter suffixes.
-    parts = [part for part in norm.split("/") if part and not part.endswith(":")]
+    # Absolute or parent-escaped path: check progressively shorter suffixes.
+    parts = [part for part in norm.split("/") if part and part != ".." and not part.endswith(":")]
     for idx in range(len(parts)):
         suffix = "/".join(parts[idx:])
         if any(glob_to_regex(g).match(suffix) is not None for g in globs):
+            return True
+    return False
+
+
+def matches_path_globs(
+    path_str: str,
+    globs: Sequence[str],
+    cwd: str = "",
+    *,
+    match_dir_prefix: bool = False,
+) -> bool:
+    """Return True if canonicalized lexical or resolved path_str matches any glob."""
+    raw = path_str.strip()
+    if not raw or not globs:
+        return False
+
+    candidates: list[tuple[str, bool]] = []
+    seen: set[tuple[str, bool]] = set()
+
+    def _add_candidate(norm: str, is_rel: bool) -> None:
+        if not norm:
+            return
+        key = (norm, is_rel)
+        if key not in seen:
+            seen.add(key)
+            candidates.append(key)
+
+    lex = canonicalize_posix_path(raw)
+    lex_is_abs = lex.startswith("/") or (len(lex) >= 2 and lex[1] == ":")
+    if cwd:
+        cwd_lex = canonicalize_posix_path(cwd)
+        if lex_is_abs:
+            prefix = cwd_lex.rstrip("/") + "/"
+            if lex.startswith(prefix):
+                _add_candidate(lex[len(prefix) :], True)
+            elif lex == cwd_lex.rstrip("/"):
+                _add_candidate(".", True)
+            else:
+                _add_candidate(lex, False)
+        else:
+            joined = canonicalize_posix_path(posixpath.join(cwd_lex, lex))
+            prefix = cwd_lex.rstrip("/") + "/"
+            if joined.startswith(prefix):
+                _add_candidate(joined[len(prefix) :], True)
+            elif joined == cwd_lex.rstrip("/"):
+                _add_candidate(".", True)
+            else:
+                _add_candidate(joined, False)
+    _add_candidate(lex, not lex_is_abs)
+
+    res_norm, res_is_rel = normalize_rel_path(raw, cwd=cwd)
+    _add_candidate(res_norm, res_is_rel)
+
+    for norm, is_rel in candidates:
+        if _matches_any_glob(norm, is_rel, globs):
+            return True
+        if (
+            match_dir_prefix
+            and norm not in ("", ".", "/")
+            and not norm.endswith("/")
+            and _matches_any_glob(norm + "/", is_rel, globs)
+        ):
             return True
     return False
 
@@ -436,6 +571,159 @@ def _parse_gitdir_main_repo(worktree_root: Path, dot_git_file: Path) -> Path | N
         return None
 
 
+def _strip_toml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _split_toml_items(body: str) -> list[str]:
+    items: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    in_single = False
+    in_double = False
+    escaped = False
+    for ch in body:
+        if escaped:
+            cur.append(ch)
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            cur.append(ch)
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            cur.append(ch)
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            cur.append(ch)
+            continue
+        if not in_single and not in_double:
+            if ch in ("[", "{"):
+                depth += 1
+            elif ch in ("]", "}"):
+                depth -= 1
+            elif ch == "," and depth == 0:
+                piece = "".join(cur).strip()
+                if piece:
+                    items.append(piece)
+                cur = []
+                continue
+        cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
+def _parse_toml_value(raw: str) -> Any:
+    val = raw.strip()
+    if not val:
+        return ""
+    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+        try:
+            return json.loads(val)
+        except ValueError:
+            return val[1:-1]
+    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+        return val[1:-1]
+    if val == "true":
+        return True
+    if val == "false":
+        return False
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        if not inner:
+            return []
+        return [_parse_toml_value(part) for part in _split_toml_items(inner)]
+    if val.startswith("{") and val.endswith("}"):
+        inner = val[1:-1].strip()
+        tbl: dict[str, Any] = {}
+        if inner:
+            for item in _split_toml_items(inner):
+                if "=" in item:
+                    k, v = item.split("=", 1)
+                    tbl[k.strip().strip('"').strip("'")] = _parse_toml_value(v)
+        return tbl
+    clean_num = val.replace("_", "")
+    if re.fullmatch(r"[+-]?\d+", clean_num):
+        return int(clean_num)
+    if re.fullmatch(r"[+-]?\d+\.\d+(?:[eE][+-]?\d+)?", clean_num):
+        return float(clean_num)
+    return val
+
+
+def parse_toml_subset(text: str) -> dict[str, Any]:
+    """Pure-stdlib Python 3.9+ TOML subset parser supporting tables, arrays, strings, and scalars."""
+    root: dict[str, Any] = {}
+    current: dict[str, Any] = root
+    lines = text.splitlines()
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        cleaned = _strip_toml_comment(lines[idx]).strip()
+        idx += 1
+        if not cleaned:
+            continue
+        if cleaned.startswith("[[") and cleaned.endswith("]]"):
+            # Isolate array-of-tables keys from the previous table section.
+            current = {}
+            continue
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            section_path = [seg.strip().strip('"').strip("'") for seg in cleaned[1:-1].split(".")]
+            target = root
+            for seg in section_path:
+                if not seg:
+                    continue
+                nxt = target.get(seg)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    target[seg] = nxt
+                target = nxt
+            current = target
+            continue
+        if "=" not in cleaned:
+            continue
+        key_raw, val_raw = cleaned.split("=", 1)
+        key = key_raw.strip().strip('"').strip("'")
+        val_buf = val_raw.strip()
+        while val_buf.startswith("[") and val_buf.count("[") > val_buf.count("]") and idx < total:
+            next_line = _strip_toml_comment(lines[idx]).strip()
+            idx += 1
+            if next_line:
+                val_buf = val_buf + " " + next_line
+        current[key] = _parse_toml_value(val_buf)
+    return root
+
+
+def load_toml_text(text: str) -> dict[str, Any]:
+    """Load TOML using stdlib tomllib when available, else pure-stdlib parse_toml_subset."""
+    if sys.version_info >= (3, 11):
+        try:
+            import tomllib
+        except ModuleNotFoundError:
+            return parse_toml_subset(text)
+        return dict(tomllib.loads(text))
+    return parse_toml_subset(text)
+
+
 def _validate_regex_list(
     raw_list: Any,
     field_name: str,
@@ -458,6 +746,32 @@ def _validate_regex_list(
             continue
         valid.append(item)
     return tuple(valid)
+
+
+def _validate_compiled_regex_list(
+    raw_list: Any,
+    field_name: str,
+    origin: str,
+    warnings: list[str],
+    fallback: tuple[re.Pattern[str], ...],
+) -> tuple[re.Pattern[str], ...]:
+    if not isinstance(raw_list, list):
+        warnings.append(f"{origin}: '{field_name}' must be a list of strings")
+        return fallback
+    compiled: list[re.Pattern[str]] = []
+    for item in raw_list:
+        if isinstance(item, re.Pattern):
+            compiled.append(item)
+            continue
+        if not isinstance(item, str):
+            warnings.append(f"{origin}: '{field_name}' contains non-string entry {item!r}")
+            continue
+        try:
+            compiled.append(re.compile(item, re.IGNORECASE))
+        except re.error as exc:
+            warnings.append(f"{origin}: invalid regex in '{field_name}': {item!r} ({exc})")
+            continue
+    return tuple(compiled)
 
 
 def _validate_string_list(
@@ -687,6 +1001,54 @@ def _merge_check_report_config(
         else:
             warnings.append(f"{origin}: check_report.allow_unpaired_deltas must be a boolean")
 
+    trial_count = base.trial_count
+    if "trial_count" in raw_cr:
+        val = raw_cr["trial_count"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            trial_count = val
+        else:
+            warnings.append(f"{origin}: check_report.trial_count must be a non-negative integer")
+
+    require_deflated_hurdle = base.require_deflated_hurdle
+    if "require_deflated_hurdle" in raw_cr:
+        val = raw_cr["require_deflated_hurdle"]
+        if isinstance(val, bool):
+            require_deflated_hurdle = val
+        else:
+            warnings.append(f"{origin}: check_report.require_deflated_hurdle must be a boolean")
+
+    hurdle_alpha = base.hurdle_alpha
+    if "hurdle_alpha" in raw_cr:
+        val = raw_cr["hurdle_alpha"]
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and 0.0 < float(val) < 1.0:
+            hurdle_alpha = float(val)
+        else:
+            warnings.append(f"{origin}: check_report.hurdle_alpha must be a number in (0.0, 1.0)")
+
+    min_distinct_sources = base.min_distinct_sources
+    if "min_distinct_sources" in raw_cr:
+        val = raw_cr["min_distinct_sources"]
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            min_distinct_sources = val
+        else:
+            warnings.append(
+                f"{origin}: check_report.min_distinct_sources must be a non-negative integer"
+            )
+
+    temporal_cutoff_utc = base.temporal_cutoff_utc
+    if "temporal_cutoff_utc" in raw_cr:
+        val = raw_cr["temporal_cutoff_utc"]
+        if isinstance(val, str):
+            trimmed = val.strip()
+            if not trimmed or _ISO_CUTOFF_HINT_RE.match(trimmed) is not None:
+                temporal_cutoff_utc = trimmed
+            else:
+                warnings.append(
+                    f"{origin}: check_report.temporal_cutoff_utc must be an ISO-8601 timestamp or date"
+                )
+        else:
+            warnings.append(f"{origin}: check_report.temporal_cutoff_utc must be a string")
+
     return ReportConfig(
         strict_reader=strict_reader,
         require_provenance_sources=require_provenance_sources,
@@ -703,6 +1065,11 @@ def _merge_check_report_config(
         min_internal_sources=min_internal_sources,
         min_measured_grade_share=min_measured_grade_share,
         allow_unpaired_deltas=allow_unpaired_deltas,
+        trial_count=trial_count,
+        require_deflated_hurdle=require_deflated_hurdle,
+        hurdle_alpha=hurdle_alpha,
+        min_distinct_sources=min_distinct_sources,
+        temporal_cutoff_utc=temporal_cutoff_utc,
     )
 
 
@@ -906,22 +1273,59 @@ def _merge_config_dict(
         else:
             warnings.append(f"{origin}: 'routes_ledger_heading' must be a string")
 
-    enabled_guards = base.enabled_guards
-    if "enabled_guards" in data:
-        raw_guards = data["enabled_guards"]
-        if isinstance(raw_guards, Mapping):
-            guard_values = enabled_guards.to_dict()
-            for gkey, gval in raw_guards.items():
-                if gkey not in _KNOWN_GUARD_KEYS:
-                    warnings.append(f"{origin}: unknown enabled_guards key '{gkey}'")
-                    continue
-                if isinstance(gval, bool):
-                    guard_values[gkey] = gval
-                else:
-                    warnings.append(f"{origin}: enabled_guards.{gkey} must be a boolean")
-            enabled_guards = EnabledGuards(**guard_values)
+    vault_globs = base.vault_globs
+    if "vault_globs" in data:
+        vault_globs = _validate_string_list(
+            data["vault_globs"],
+            "vault_globs",
+            origin,
+            warnings,
+            base.vault_globs,
+        )
+
+    vault_unlock_receipt = base.vault_unlock_receipt
+    if "vault_unlock_receipt" in data:
+        val = data["vault_unlock_receipt"]
+        if isinstance(val, str) and val.strip():
+            vault_unlock_receipt = val.strip()
         else:
-            warnings.append(f"{origin}: 'enabled_guards' must be a JSON object")
+            warnings.append(f"{origin}: 'vault_unlock_receipt' must be a non-empty string")
+
+    eval_command_patterns = base.eval_command_patterns
+    if "eval_command_patterns" in data:
+        eval_command_patterns = _validate_compiled_regex_list(
+            data["eval_command_patterns"],
+            "eval_command_patterns",
+            origin,
+            warnings,
+            base.eval_command_patterns,
+        )
+
+    trial_ledger_path = base.trial_ledger_path
+    if "trial_ledger_path" in data:
+        val = data["trial_ledger_path"]
+        if isinstance(val, str) and val.strip():
+            trial_ledger_path = val.strip()
+        else:
+            warnings.append(f"{origin}: 'trial_ledger_path' must be a non-empty string")
+
+    enabled_guards = base.enabled_guards
+    for guards_key in ("guards", "enabled_guards"):
+        if guards_key in data:
+            raw_guards = data[guards_key]
+            if isinstance(raw_guards, Mapping):
+                guard_values = enabled_guards.to_dict()
+                for gkey, gval in raw_guards.items():
+                    if gkey not in _KNOWN_GUARD_KEYS:
+                        warnings.append(f"{origin}: unknown {guards_key} key '{gkey}'")
+                        continue
+                    if isinstance(gval, bool):
+                        guard_values[gkey] = gval
+                    else:
+                        warnings.append(f"{origin}: {guards_key}.{gkey} must be a boolean")
+                enabled_guards = EnabledGuards(**guard_values)
+            else:
+                warnings.append(f"{origin}: '{guards_key}' must be a JSON object")
 
     check_report = base.check_report
     if "check_report" in data:
@@ -954,6 +1358,10 @@ def _merge_config_dict(
         source_citation_patterns=source_citation_patterns,
         require_owner_quotes_on_attribution=require_owner_quotes_on_attribution,
         routes_ledger_heading=routes_ledger_heading,
+        vault_globs=vault_globs,
+        vault_unlock_receipt=vault_unlock_receipt,
+        eval_command_patterns=eval_command_patterns,
+        trial_ledger_path=trial_ledger_path,
         enabled_guards=enabled_guards,
         check_report=check_report,
         source=origin,
@@ -983,6 +1391,66 @@ def _load_json_layer(
     return _merge_config_dict(cfg, raw, str(path), warnings)
 
 
+def _load_toml_layer(
+    cfg: EpistemicConfig,
+    path: Path,
+    warnings: list[str],
+    require_exists: bool = False,
+) -> EpistemicConfig:
+    if not path.is_file():
+        if require_exists:
+            warnings.append(f"{path}: configured override file does not exist")
+        return cfg
+    try:
+        raw = load_toml_text(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        warnings.append(f"{path}: failed to load TOML config ({exc})")
+        return cfg
+    if not isinstance(raw, dict):
+        warnings.append(f"{path}: top-level TOML value must be a table")
+        return cfg
+    return _merge_config_dict(cfg, raw, str(path), warnings)
+
+
+def _load_pyproject_layer(
+    cfg: EpistemicConfig,
+    path: Path,
+    warnings: list[str],
+) -> EpistemicConfig:
+    if not path.is_file():
+        return cfg
+    try:
+        raw = load_toml_text(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        warnings.append(f"{path}: failed to load pyproject.toml ({exc})")
+        return cfg
+    tool_tbl = raw.get("tool")
+    if not isinstance(tool_tbl, Mapping):
+        return cfg
+    for section_name in ("epistemic", "epistemic_hooks", "epistemic-hooks"):
+        section = tool_tbl.get(section_name)
+        if isinstance(section, Mapping):
+            cfg = _merge_config_dict(cfg, section, f"{path}#tool.{section_name}", warnings)
+    return cfg
+
+
+def _load_config_file_layer(
+    cfg: EpistemicConfig,
+    path: Path,
+    warnings: list[str],
+    require_exists: bool = False,
+) -> EpistemicConfig:
+    if path.name.lower() == "pyproject.toml":
+        if not path.is_file():
+            if require_exists:
+                warnings.append(f"{path}: configured override file does not exist")
+            return cfg
+        return _load_pyproject_layer(cfg, path, warnings)
+    if path.suffix.lower() == ".toml":
+        return _load_toml_layer(cfg, path, warnings, require_exists=require_exists)
+    return _load_json_layer(cfg, path, warnings, require_exists=require_exists)
+
+
 def load_config(
     cwd: str = "",
     workspace_paths: Sequence[str] = (),
@@ -1002,17 +1470,24 @@ def load_config(
             return
         if path.is_file() or require_exists:
             seen_paths.add(key)
-        cfg = _load_json_layer(cfg, path, warnings, require_exists=require_exists)
+        cfg = _load_config_file_layer(cfg, path, warnings, require_exists=require_exists)
+
+    def _apply_dir_layers(directory: Path) -> None:
+        _apply_once(directory / "pyproject.toml")
+        _apply_once(directory / ".agents" / "epistemic.json")
+        _apply_once(directory / ".agents" / "epistemic.toml")
 
     # Layer 2: Global config files (unless disabled)
     if os.environ.get("EPISTEMIC_HOOKS_DISABLE_GLOBAL_CONFIG") != "1":
-        home_cfg = Path.home() / ".gemini" / "config" / "epistemic.json"
-        _apply_once(home_cfg)
+        global_dir = Path.home() / ".gemini" / "config"
+        _apply_once(global_dir / "epistemic.json")
+        _apply_once(global_dir / "epistemic.toml")
         plugin_data = os.environ.get("PLUGIN_DATA", "").strip()
         if plugin_data:
             _apply_once(Path(plugin_data) / "epistemic.json")
+            _apply_once(Path(plugin_data) / "epistemic.toml")
 
-    # Layer 3 & 4: Git-worktree main-repo inheritance + ancestor .agents/epistemic.json
+    # Layer 3 & 4: Git-worktree main-repo inheritance + ancestor pyproject/json/toml layers
     anchor = cwd.strip() or (workspace_paths[0].strip() if workspace_paths else "")
     if anchor:
         start_dir = Path(anchor)
@@ -1020,7 +1495,7 @@ def load_config(
             start_dir = start_dir.parent
         repo_root, main_repo = _resolve_git_worktree_roots(start_dir)
         if main_repo is not None:
-            _apply_once(main_repo / ".agents" / "epistemic.json")
+            _apply_dir_layers(main_repo)
 
         ancestor_dirs: list[Path] = []
         try:
@@ -1040,7 +1515,7 @@ def load_config(
             ancestor_dirs.append(resolved_start)
 
         for directory in ancestor_dirs:
-            _apply_once(directory / ".agents" / "epistemic.json")
+            _apply_dir_layers(directory)
 
     # Layer 5: Highest-priority explicit env override
     env_override = os.environ.get("EPISTEMIC_HOOKS_CONFIG_PATH", "").strip()
@@ -1048,32 +1523,5 @@ def load_config(
         _apply_once(Path(env_override), require_exists=True)
 
     if tuple(warnings) != cfg.config_warnings:
-        cfg = EpistemicConfig(
-            provenance_mode=cfg.provenance_mode,
-            governed_doc_globs=cfg.governed_doc_globs,
-            exclude_doc_globs=cfg.exclude_doc_globs,
-            check_doc_citations=cfg.check_doc_citations,
-            citation_sentinel=cfg.citation_sentinel,
-            ignored_uri_schemes=cfg.ignored_uri_schemes,
-            allow_external_existing_file_uris=cfg.allow_external_existing_file_uris,
-            stop_scan_mode=cfg.stop_scan_mode,
-            forbid_placeholder_times=cfg.forbid_placeholder_times,
-            max_clock_skew_seconds=cfg.max_clock_skew_seconds,
-            transcript_scan_bytes=cfg.transcript_scan_bytes,
-            transcript_max_rows=cfg.transcript_max_rows,
-            strict_transcript=cfg.strict_transcript,
-            strict_reader=cfg.strict_reader,
-            query_command_patterns=cfg.query_command_patterns,
-            query_tool_names=cfg.query_tool_names,
-            absence_claim_patterns=cfg.absence_claim_patterns,
-            empirical_recall_patterns=cfg.empirical_recall_patterns,
-            source_citation_patterns=cfg.source_citation_patterns,
-            require_owner_quotes_on_attribution=cfg.require_owner_quotes_on_attribution,
-            routes_ledger_heading=cfg.routes_ledger_heading,
-            enabled_guards=cfg.enabled_guards,
-            check_report=cfg.check_report,
-            source=cfg.source,
-            sources=cfg.sources,
-            config_warnings=tuple(warnings),
-        )
+        cfg = replace(cfg, config_warnings=tuple(warnings))
     return cfg

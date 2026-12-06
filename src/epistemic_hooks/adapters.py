@@ -1,10 +1,14 @@
-"""Multi-harness wire protocol adapter for Google Antigravity and Claude Code."""
+"""Multi-harness wire protocol adapter for Google Antigravity, Claude Code, and Gemini CLI."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import json
 import os
+import posixpath
 import re
+import shlex
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,9 +19,23 @@ from .clock import (
     check_doc_citations,
     check_future_timestamps,
     check_placeholder_timestamps,
+    parse_iso_timestamp,
 )
-from .config import EpistemicConfig, load_config, matches_governed_doc
-from .provenance import SHELL_COMMAND_TOOLS, check_numeric_provenance, extract_write_intents
+from .config import (
+    EpistemicConfig,
+    canonicalize_posix_path,
+    load_config,
+    matches_governed_doc,
+    matches_path_globs,
+)
+from .provenance import (
+    EDIT_WRITE_TOOLS,
+    SHELL_COMMAND_TOOLS,
+    _first_str,
+    _split_shell_segments,
+    check_numeric_provenance,
+    extract_write_intents,
+)
 from .transcript import (
     TranscriptSnapshot,
     read_transcript,
@@ -67,8 +85,63 @@ CLAUDE_CODE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+GEMINI_CLI_EVENTS: frozenset[str] = frozenset(
+    {
+        "BeforeTool",
+        "AfterTool",
+        "BeforeToolSelection",
+    }
+)
+
+VAULT_OVERRIDE_FLAGS: frozenset[str] = frozenset({"allow-vault-read"})
+
+READ_SEARCH_TOOLS: frozenset[str] = frozenset(
+    {
+        "Read",
+        "Grep",
+        "Glob",
+        "LS",
+        "NotebookRead",
+        "NotebookEdit",
+        "read_file",
+        "read_many_files",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "grep_search",
+        "search_file_content",
+        "find_by_name",
+        "find_files",
+        "glob",
+        "list_dir",
+        "list_directory",
+    }
+)
+
+_GLOB_SEARCH_TOOLS: frozenset[str] = frozenset({"Glob", "glob", "find_by_name", "find_files"})
+_DIRECT_PATH_ARG_KEYS: tuple[str, ...] = (
+    "file_path",
+    "Path",
+    "TargetFile",
+    "path",
+    "AbsolutePath",
+    "SearchPath",
+    "SearchDirectory",
+    "DirectoryPath",
+    "directory",
+    "dir_path",
+    "dir",
+    "file",
+    "target",
+    "notebook_path",
+)
+_LIST_PATH_ARG_KEYS: tuple[str, ...] = ("paths", "files", "include", "targets", "Includes")
+_SHELL_REDIR_PREFIX_RE = re.compile(r"^(?:\d*>>|\d*>\|?|\d*<|&>>?)")
+_INLINE_QUOTED_LIT_RE = re.compile(r"(['\"])((?:\\.|(?!\1)[^\\\n])+)\1")
+_INLINE_PATH_SPLIT_RE = re.compile(r"[\s()'\",;\[\]{}|<>]+")
+
 _TURN_FLAG_RE = re.compile(
-    r"\[(bypass-epistemic|allow-derived-figures|allow-unqueried)\]",
+    r"\[(bypass-epistemic|allow-derived-figures|allow-unqueried|allow-vault-read)\]",
     re.IGNORECASE,
 )
 
@@ -89,9 +162,12 @@ class HookDecision:
 
 
 def detect_harness(payload: Mapping[str, Any], override: str = "auto") -> str:
-    """Classify a hook payload as 'antigravity' or 'claude-code' in O(1)."""
-    if override in ("antigravity", "claude-code"):
+    """Classify a hook payload as 'antigravity', 'claude-code', or 'gemini-cli' in O(1)."""
+    if override in ("antigravity", "claude-code", "gemini-cli"):
         return override
+    raw_event = payload.get("hook_event_name") or payload.get("event")
+    if isinstance(raw_event, str) and raw_event.strip() in GEMINI_CLI_EVENTS:
+        return "gemini-cli"
     keys = payload.keys()
     if any(k in keys for k in ANTIGRAVITY_KEYS):
         return "antigravity"
@@ -112,7 +188,11 @@ def extract_turn_flags(text: str) -> frozenset[str]:
 
 def fail_open_response(harness: str, event: str = "PreToolUse") -> dict[str, Any]:
     """Return the safe fail-open wire response for the given harness and event."""
-    if harness == "claude-code" or event == "PostToolUse":
+    if harness in ("claude-code", "gemini-cli") or event in (
+        "PostToolUse",
+        "AfterTool",
+        "BeforeToolSelection",
+    ):
         return {}
     return {"decision": "allow"}
 
@@ -131,7 +211,14 @@ def build_wire_response(
     reason: str = "",
 ) -> dict[str, Any]:
     """Serialize an abstract guard action into the target harness wire contract."""
-    if event == "PostToolUse":
+    if event in ("PostToolUse", "AfterTool", "BeforeToolSelection"):
+        return {}
+
+    if harness == "gemini-cli":
+        if action in ("deny", "block"):
+            return {"decision": "deny", "reason": reason}
+        if action == "advise" and reason:
+            return {"decision": "allow", "reason": reason}
         return {}
 
     if event in ("Stop", "SubagentStop"):
@@ -141,7 +228,7 @@ def build_wire_response(
             return {"decision": "continue", "reason": reason}
         return {} if harness == "claude-code" else {"decision": "allow"}
 
-    # PreToolUse
+    # PreToolUse / BeforeTool
     if action == "deny":
         if harness == "claude-code":
             return {
@@ -169,7 +256,7 @@ def build_wire_response(
 def _extract_event_name(payload: Mapping[str, Any], event_override: str = "") -> str:
     if event_override:
         return event_override
-    raw = payload.get("hookEventName") or payload.get("hook_event_name")
+    raw = payload.get("hookEventName") or payload.get("hook_event_name") or payload.get("event")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
     if "toolCall" in payload or "tool_name" in payload:
@@ -185,9 +272,11 @@ def _extract_event_name(payload: Mapping[str, Any], event_override: str = "") ->
 
 
 def _extract_tool_call(payload: Mapping[str, Any], harness: str) -> tuple[str, dict[str, Any]]:
-    if harness == "claude-code" or "tool_name" in payload:
+    if harness in ("claude-code", "gemini-cli") or "tool_name" in payload:
         name = str(payload.get("tool_name") or "").strip()
         raw_input = payload.get("tool_input")
+        if raw_input is None:
+            raw_input = payload.get("args", payload.get("arguments"))
         if isinstance(raw_input, str):
             try:
                 parsed = json.loads(raw_input)
@@ -237,11 +326,279 @@ def _resolve_transcript_path(payload: Mapping[str, Any], harness: str, event: st
         fallback = payload.get("transcriptPath")
         return str(fallback).strip() if isinstance(fallback, str) else ""
 
-    if harness == "claude-code":
+    if harness in ("claude-code", "gemini-cli"):
         val = payload.get("transcript_path") or payload.get("transcriptPath")
     else:
         val = payload.get("transcriptPath") or payload.get("transcript_path")
     return str(val).strip() if isinstance(val, str) else ""
+
+
+def _atomic_write_json(path: Path, data: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload_text = json.dumps(data, indent=2, sort_keys=False) + "\n"
+    tmp_name = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_name = fh.name
+            fh.write(payload_text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except OSError:
+        if tmp_name:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+        raise
+
+
+def write_vault_unlock_receipt(
+    receipt_path: Path,
+    *,
+    reason: str,
+    single_use: bool = False,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically write an unconsumed holdout-vault unlock receipt JSON file."""
+    ts_dt = (now if now is not None else dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    receipt: dict[str, Any] = {
+        "unlocked": True,
+        "reason": reason.strip(),
+        "created_utc": ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "single_use": bool(single_use),
+        "consumed": False,
+    }
+    _atomic_write_json(receipt_path, receipt)
+    return receipt
+
+
+def _resolve_vault_receipt_path(conf: EpistemicConfig, cwd: str) -> Path | None:
+    raw = conf.vault_unlock_receipt.strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_absolute():
+        return p
+    if not cwd:
+        return None
+    return Path(cwd) / p
+
+
+def _check_and_consume_vault_receipt(
+    conf: EpistemicConfig,
+    cwd: str,
+    *,
+    now: dt.datetime | None = None,
+) -> bool:
+    receipt_path = _resolve_vault_receipt_path(conf, cwd)
+    if receipt_path is None or not receipt_path.is_file():
+        return False
+    try:
+        loaded = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(loaded, dict) or not loaded:
+        return False
+    if loaded.get("consumed") is True:
+        return False
+    if "unlocked" in loaded and loaded["unlocked"] is not True:
+        return False
+    has_valid_marker = (
+        loaded.get("unlocked") is True
+        or (isinstance(loaded.get("reason"), str) and bool(loaded["reason"].strip()))
+        or loaded.get("single_use") is True
+    )
+    if not has_valid_marker:
+        return False
+
+    now_utc = (now if now is not None else dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    raw_exp = loaded.get("expires_utc")
+    if isinstance(raw_exp, str) and raw_exp.strip():
+        exp_dt = parse_iso_timestamp(raw_exp.strip(), default_tz=dt.timezone.utc)
+        if exp_dt is None or now_utc > exp_dt.astimezone(dt.timezone.utc):
+            return False
+
+    if loaded.get("single_use") is True:
+        updated = dict(loaded)
+        updated["consumed"] = True
+        updated["consumed_utc"] = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            _atomic_write_json(receipt_path, updated)
+        except OSError:
+            return False
+    return True
+
+
+def _extract_shell_path_candidates(command: str) -> list[str]:
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip().strip("'\"")
+        if not cleaned or cleaned in seen:
+            return
+        seen.add(cleaned)
+        candidates.append(cleaned)
+
+    for seg in _split_shell_segments(command):
+        try:
+            tokens = shlex.split(seg)
+        except ValueError:
+            tokens = seg.split()
+        for tok in tokens:
+            stripped = _SHELL_REDIR_PREFIX_RE.sub("", tok)
+            if stripped:
+                _add(stripped)
+            if "=" in stripped:
+                _, rhs = stripped.split("=", 1)
+                if rhs:
+                    _add(rhs)
+            for qm in _INLINE_QUOTED_LIT_RE.finditer(tok):
+                _add(qm.group(2))
+            if "/" in tok or "\\" in tok:
+                for piece in _INLINE_PATH_SPLIT_RE.split(tok):
+                    if piece:
+                        _add(_SHELL_REDIR_PREFIX_RE.sub("", piece))
+    return candidates
+
+
+def _extract_tool_target_paths(tool_name: str, tool_args: Mapping[str, Any]) -> list[str]:
+    norm_name = tool_name.strip()
+    short_name = norm_name.split(":")[-1].split(".")[-1]
+    effective_tool = (
+        norm_name
+        if (
+            norm_name in SHELL_COMMAND_TOOLS
+            or norm_name in EDIT_WRITE_TOOLS
+            or norm_name in READ_SEARCH_TOOLS
+        )
+        else short_name
+    )
+
+    if effective_tool in SHELL_COMMAND_TOOLS:
+        cmd = _first_str(tool_args, ("command", "CommandLine", "cmd"))
+        return _extract_shell_path_candidates(cmd) if cmd else []
+
+    if effective_tool not in EDIT_WRITE_TOOLS and effective_tool not in READ_SEARCH_TOOLS:
+        return []
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    dir_values: list[str] = []
+
+    def _add(raw: str) -> None:
+        cleaned = raw.strip()
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            candidates.append(cleaned)
+
+    for key in _DIRECT_PATH_ARG_KEYS:
+        val = tool_args.get(key)
+        if isinstance(val, str) and val.strip():
+            _add(val)
+            dir_values.append(val.strip())
+
+    for key in _LIST_PATH_ARG_KEYS:
+        val = tool_args.get(key)
+        if isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    _add(item)
+        elif isinstance(val, str) and val.strip():
+            _add(val)
+
+    glob_val = tool_args.get("glob")
+    if isinstance(glob_val, str) and glob_val.strip():
+        _add(glob_val)
+        for base_dir in dir_values:
+            _add(posixpath.join(base_dir.replace("\\", "/"), glob_val.strip()))
+
+    if effective_tool in _GLOB_SEARCH_TOOLS:
+        for pkey in ("pattern", "Pattern"):
+            pval = tool_args.get(pkey)
+            if isinstance(pval, str) and pval.strip():
+                _add(pval)
+                for base_dir in dir_values:
+                    _add(posixpath.join(base_dir.replace("\\", "/"), pval.strip()))
+
+    return candidates
+
+
+def _find_vault_matched_targets(
+    tool_name: str,
+    tool_args: Mapping[str, Any],
+    vault_globs: tuple[str, ...],
+    cwd: str,
+) -> list[str]:
+    if not vault_globs:
+        return []
+    matched: list[str] = []
+    seen: set[str] = set()
+    for raw_target in _extract_tool_target_paths(tool_name, tool_args):
+        canonical = canonicalize_posix_path(raw_target)
+        if not canonical:
+            continue
+        if canonical in seen:
+            continue
+        if matches_path_globs(canonical, vault_globs, cwd=cwd, match_dir_prefix=True) or (
+            canonical != raw_target
+            and matches_path_globs(raw_target, vault_globs, cwd=cwd, match_dir_prefix=True)
+        ):
+            seen.add(canonical)
+            matched.append(canonical)
+    return matched
+
+
+def _evaluate_post_tool_use(
+    *,
+    payload: Mapping[str, Any],
+    harness: str,
+    event: str,
+    conf: EpistemicConfig,
+    cwd: str,
+    now: dt.datetime | None,
+) -> HookDecision:
+    recorded_rule_ids: tuple[str, ...] = ()
+    reason = ""
+    if conf.eval_command_patterns:
+        tool_name, tool_args = _extract_tool_call(payload, harness)
+        short_name = tool_name.split(":")[-1].split(".")[-1]
+        if tool_name in SHELL_COMMAND_TOOLS or short_name in SHELL_COMMAND_TOOLS:
+            cmd = _first_str(tool_args, ("command", "CommandLine", "cmd"))
+            if cmd and any(rx.search(cmd) for rx in conf.eval_command_patterns):
+                ledger_raw = conf.trial_ledger_path.strip()
+                if ledger_raw:
+                    raw_path = Path(ledger_raw)
+                    ledger_p: Path | None = (
+                        raw_path
+                        if raw_path.is_absolute()
+                        else (Path(cwd) / raw_path if cwd else None)
+                    )
+                    if ledger_p is not None:
+                        from .prereg import append_trial_record
+
+                        try:
+                            row = append_trial_record(ledger_p, cmd=cmd, now=now)
+                            recorded_rule_ids = ("trials.recorded",)
+                            reason = f"Recorded monotonic trial K={row['trial_index']}."
+                        except OSError:
+                            pass
+    return HookDecision(
+        harness=harness,
+        event=event,
+        action="allow",
+        rule_ids=recorded_rule_ids,
+        reason=reason,
+        response={},
+        config_sources=conf.sources,
+        config_warnings=conf.config_warnings,
+    )
 
 
 def evaluate_payload(
@@ -253,7 +610,7 @@ def evaluate_payload(
     cwd_override: str = "",
     now: dt.datetime | None = None,
 ) -> HookDecision:
-    """Evaluate a PreToolUse, Stop, SubagentStop, or PostToolUse payload across harnesses."""
+    """Evaluate a PreToolUse, BeforeTool, Stop, SubagentStop, PostToolUse, or AfterTool payload."""
     harness = detect_harness(payload, override=harness_override)
     event = _extract_event_name(payload, event_override=event_override)
 
@@ -263,14 +620,24 @@ def evaluate_payload(
 
     conf = cfg if cfg is not None else load_config(cwd=cwd, workspace_paths=workspaces)
 
-    if event == "PostToolUse":
+    if event in ("PostToolUse", "AfterTool"):
+        return _evaluate_post_tool_use(
+            payload=payload,
+            harness=harness,
+            event=event,
+            conf=conf,
+            cwd=cwd,
+            now=now,
+        )
+
+    if event == "BeforeToolSelection":
         return HookDecision(
             harness=harness,
             event=event,
             action="allow",
             rule_ids=(),
             reason="",
-            response={},
+            response=fail_open_response(harness, event),
             config_sources=conf.sources,
             config_warnings=conf.config_warnings,
         )
@@ -321,7 +688,7 @@ def evaluate_payload(
             turn_flags=tuple(sorted(payload_flags)),
         )
 
-    if event == "PreToolUse":
+    if event in ("PreToolUse", "BeforeTool"):
         return _evaluate_pre_tool_use(
             payload=payload,
             harness=harness,
@@ -369,11 +736,15 @@ def _transcript_unreadable_detail(
         if event == "SubagentStop":
             key_name = (
                 "agent_transcript_path"
-                if harness == "claude-code"
+                if harness in ("claude-code", "gemini-cli")
                 else "agentTranscriptPath"
             )
         else:
-            key_name = "transcript_path" if harness == "claude-code" else "transcriptPath"
+            key_name = (
+                "transcript_path"
+                if harness in ("claude-code", "gemini-cli")
+                else "transcriptPath"
+            )
         return (
             f"Missing {key_name} for {event} while strict_transcript is enabled "
             f"(payload keys: {len(payload)})."
@@ -395,6 +766,57 @@ def _evaluate_pre_tool_use(
     now: dt.datetime | None,
 ) -> HookDecision:
     tool_name, tool_args = _extract_tool_call(payload, harness)
+    snapshot: TranscriptSnapshot | None = None
+    turn_flags = payload_flags
+
+    if conf.guards.holdout_vault and conf.vault_globs:
+        vault_hits = _find_vault_matched_targets(tool_name, tool_args, conf.vault_globs, cwd=cwd)
+        if vault_hits:
+            if not (turn_flags & VAULT_OVERRIDE_FLAGS) and transcript_path:
+                snapshot = read_transcript(
+                    transcript_path,
+                    scan_bytes=conf.transcript_scan_bytes,
+                    max_rows=conf.transcript_max_rows,
+                )
+                turn_flags = payload_flags | extract_turn_flags(snapshot.latest_user_input)
+                if "bypass-epistemic" in turn_flags:
+                    return HookDecision(
+                        harness=harness,
+                        event=event,
+                        action="allow",
+                        rule_ids=("turn_flag.bypass_epistemic",),
+                        reason="Bypassed all epistemic guards via [bypass-epistemic].",
+                        response=build_wire_response(harness, event, "allow"),
+                        config_sources=conf.sources,
+                        config_warnings=conf.config_warnings,
+                        turn_flags=tuple(sorted(turn_flags)),
+                    )
+
+            vault_authorized = bool(turn_flags & VAULT_OVERRIDE_FLAGS) or (
+                _check_and_consume_vault_receipt(conf, cwd, now=now)
+            )
+            if not vault_authorized:
+                vault_rules = ("vault.holdout_access_denied",)
+                banner = format_reason_banner(
+                    vault_rules,
+                    [
+                        f"Holdout vault access denied for target(s): {', '.join(vault_hits[:4])}. "
+                        f"Create an unlock receipt with `epistemic-hooks unlock-vault --reason ...` "
+                        f"({conf.vault_unlock_receipt}) or pass [allow-vault-read]."
+                    ],
+                )
+                return HookDecision(
+                    harness=harness,
+                    event=event,
+                    action="deny",
+                    rule_ids=vault_rules,
+                    reason=banner,
+                    response=build_wire_response(harness, event, "deny", banner),
+                    config_sources=conf.sources,
+                    config_warnings=conf.config_warnings,
+                    turn_flags=tuple(sorted(turn_flags)),
+                )
+
     intents = extract_write_intents(tool_name, tool_args, conf, cwd=cwd)
     if not intents:
         return HookDecision(
@@ -406,18 +828,19 @@ def _evaluate_pre_tool_use(
             response=build_wire_response(harness, event, "allow"),
             config_sources=conf.sources,
             config_warnings=conf.config_warnings,
-            turn_flags=tuple(sorted(payload_flags)),
+            turn_flags=tuple(sorted(turn_flags)),
         )
 
-    snapshot = (
-        read_transcript(
-            transcript_path,
-            scan_bytes=conf.transcript_scan_bytes,
-            max_rows=conf.transcript_max_rows,
+    if snapshot is None:
+        snapshot = (
+            read_transcript(
+                transcript_path,
+                scan_bytes=conf.transcript_scan_bytes,
+                max_rows=conf.transcript_max_rows,
+            )
+            if transcript_path
+            else TranscriptSnapshot.empty()
         )
-        if transcript_path
-        else TranscriptSnapshot.empty()
-    )
 
     turn_flags = payload_flags | extract_turn_flags(snapshot.latest_user_input)
     if "bypass-epistemic" in turn_flags:

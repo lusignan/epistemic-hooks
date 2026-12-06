@@ -2,11 +2,11 @@
   <a href="#readme"><img alt="epistemic-hooks" src="assets/logo.svg" height="96"></a>
 </p>
 
-**Zero-dependency, deterministic `PreToolUse` / `Stop` / `SubagentStop` epistemic verification hooks and Git-preregistered experiment report auditor for Claude Code and Google Antigravity (`0` LLM calls, pure Python 3.9+ stdlib).**
+**Zero-dependency, deterministic `PreToolUse` / `PostToolUse` / `Stop` / `SubagentStop` epistemic verification hooks, holdout data vault lock, monotonic trial counter, and Git-preregistered experiment report auditor for Claude Code, Google Antigravity, and Gemini CLI (`0` LLM calls, pure Python 3.9+ stdlib).**
 
 <p align="left">
   <a href="https://github.com/lusignan/epistemic-hooks/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/epistemic-hooks/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
-  <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Antigravity-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Antigravity"></a>
+  <a href="#30-second-quickstart"><img src="https://img.shields.io/badge/harnesses-Claude%20Code%20%7C%20Antigravity%20%7C%20Gemini%20CLI-9FBBCD?style=flat-square&labelColor=1E292D" alt="Harnesses: Claude Code | Antigravity | Gemini CLI"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.9%2B-9FBBCD?style=flat-square&labelColor=1E292D" alt="Python 3.9+"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/dependencies-0%20(stdlib%20only)-9FBBCD?style=flat-square&labelColor=1E292D" alt="Zero Dependencies"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9FBBCD?style=flat-square&labelColor=1E292D" alt="MIT License"></a>
@@ -76,7 +76,19 @@ When an assistant finishes a turn claiming `"There is no data in the table for r
 
 > **Loop-breakers & subagent isolation:** When `continuationActive: true` (Antigravity) or `stop_hook_active: true` (Claude Code), hooks return allow immediately (`{"decision": "allow"}` or `{}`). On Claude Code `SubagentStop`, only `agent_transcript_path` is read (never falling back to parent `transcript_path`).
 
-### 3. Standalone `check-report`: 12-Check Triaged Git-Preregistered Experiment Auditor
+### 3. Holdout Data Vault Lock & `git reset`-Proof Monotonic Trial Counter (`v0.2.0`)
+
+Protect holdout datasets from exploratory peeking and track every cumulative evaluation trial `K` outside `git reset` scope (configured via `.agents/epistemic.toml`, `.agents/epistemic.json`, or `pyproject.toml` `[tool.epistemic-hooks]`):
+
+- **Holdout Data Vault Lock (`vault.holdout_access_denied`):** On `PreToolUse` / `BeforeTool`, read/search/edit tools and shell commands targeting canonicalized paths (`posixpath.normpath`, blocking `docs/../vault/...` escapes) matching `vault_globs` are denied unless `[allow-vault-read]` is present or an unconsumed unlock receipt exists at `<cwd>/<vault_unlock_receipt>`. Single-use receipts (`--single-use`) are atomically marked `"consumed": true` on first authorized access.
+- **Monotonic Trial Counter & Deflated Hurdle (`record-trial`, `unlock-vault`):** On `PostToolUse` / `AfterTool`, shell commands matching `eval_command_patterns` atomically append `{"trial_index": k, "timestamp_utc": ..., "cmd_sha256": ...}` to `.agents/state/epistemic_trials.jsonl`.
+
+```bash
+epistemic-hooks record-trial --label "ablation-3" --metric "0.842" --status keep
+epistemic-hooks unlock-vault --reason "Final preregistered holdout check" --single-use
+```
+
+### 4. Standalone `check-report`: 12 Core + 3 Opt-In Git-Preregistered Experiment Checks
 
 Validate experiment rigor locally or in CI with `epistemic-hooks check-report`:
 
@@ -106,6 +118,7 @@ pip install -e .   # or: uv tool install .
 ```bash
 PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness antigravity --event PreToolUse
 PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness claude-code --event Stop
+PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness gemini-cli --event BeforeTool
 ```
 
 ### 3. Register in Claude Code (`.claude/settings.json`)
@@ -115,7 +128,19 @@ PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness claude-co
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "Edit|MultiEdit|Write|Bash",
+        "matcher": "Edit|MultiEdit|Write|Bash|Read|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 /path/to/epistemic-hooks/hooks/epistemic_guard.py",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash",
         "hooks": [
           {
             "type": "command",
@@ -168,6 +193,8 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 
 | Hook Event | Rule ID | Default Action | What It Checks |
 |---|---|---|---|
+| `PreToolUse` / `BeforeTool` | `vault.holdout_access_denied` | `deny` (when `vault_globs` non-empty) | Blocks read/search/edit tool calls and tokenized shell commands whose `posixpath.normpath`-canonicalized targets match `vault_globs` unless `[allow-vault-read]` is active or an unconsumed unlock receipt exists (single-use receipts are atomically consumed on first access). |
+| `PostToolUse` / `AfterTool` | `trials.recorded` | `allow` (`{}`) | When a shell command matches `eval_command_patterns`, atomically appends a monotonic trial row (`trial_index`, `timestamp_utc`, `cmd_sha256`) to `trial_ledger_path` outside `git reset` scope. |
 | `PreToolUse` | `provenance.unverified_figure` | `advise` (`strict` -> `deny`) | Newly added decimal figures in governed docs exist in scanned session tool outputs/inputs across file-edit tools (`Append`/`replace_all`) and shell writers (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `python -c`, `cp`/`mv`), ignoring thinking blocks, code fences, inline backticks, ISO dates, semver, git ranges, section headings, and pre-existing file figures. |
 | `PreToolUse` & `Stop` | `epistemic.transcript_unreadable` | off (`strict_transcript: true` -> `deny`/`advise`/`block`) | When `strict_transcript` is enabled, flags missing, non-file, or corrupt transcripts (`deny` on strict `PreToolUse`, `advise` on non-strict `PreToolUse`, `block`/`continue` on `Stop`/`SubagentStop`). |
 | `PreToolUse` | `clock.future_timestamp` | `deny` | Newly added ISO-8601 timestamps outside fenced blocks do not exceed `now + max_clock_skew_seconds` (exempting `expires_on`, `expires_at`, `target_eta`, `deadline`, `until`, `reset`, `quota_resets`, `valid_until`). |
@@ -182,6 +209,7 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 - `[bypass-epistemic]`: bypasses all guards for the active user turn.
 - `[allow-derived-figures]`: bypasses strict `provenance.unverified_figure` for the turn.
 - `[allow-unqueried]`: bypasses `claims.unqueried_absence` and `claims.unqueried_recall` for the turn.
+- `[allow-vault-read]`: authorizes holdout-vault reads for the active turn without consuming a vault unlock receipt.
 
 ---
 
@@ -201,6 +229,9 @@ Antigravity discovers `plugin.json`, root `hooks.json`, `rules/AGENTS.md`, and `
 10. `early_stop_justification`: checks declared `min_budget_hours` / `min_iterations` floors; if recorded usage stops below a floor, requires a closing early-stop section explaining compute invariance and addressing every open question from the brief or manifest.
 11. `evidence_mix_balance`: audits graded external sources against internal empirical tables/artifacts, enforcing `mixed_research_mode`, count/share minimums, and `min_measured_grade_share` (`needs_reader` if 100% of external sources are `asserted`).
 12. `paired_quantities_in_deltas`: validates table-level and row-level paired baseline/candidate numeric values on every reported delta row (`fail` on unpaired rows unless documented) and flags missing intervals without exact-count/no-resample notes (`needs_reader`).
+13. `deflated_trial_hurdle` *(opt-in via `require_deflated_hurdle` or `trial_count > 0`)*: resolves `K = max(trial_count, ledger_trial_count)`, verifies cumulative `K` disclosure, and enforces `z >= compute_deflated_z_hurdle(K, hurdle_alpha)` (or an explicit null/negative verdict).
+14. `source_independence` *(opt-in via `min_distinct_sources > 0`)*: verifies external URLs/URIs in the report span at least `min_distinct_sources` distinct canonical host/domain origins.
+15. `temporal_cutoff` *(opt-in via `temporal_cutoff_utc`)*: verifies zero ISO-8601 timestamps in the report or evidence logs exceed `temporal_cutoff_utc`.
 
 ---
 
@@ -226,13 +257,13 @@ Measured on **Python 3.14.3 (`Darwin arm64`)**. Sub-millisecond figures (`0.035 
 ```text
 epistemic-hooks/
 ├── src/epistemic_hooks/  # Pure-stdlib engine (adapters, claims, cli, clock, config, prereg, provenance, transcript)
-├── hooks/                # Executable PreToolUse/Stop/SubagentStop shim (epistemic_guard.py)
+├── hooks/                # Executable PreToolUse/PostToolUse/Stop/SubagentStop shim (epistemic_guard.py)
 ├── rules/                # Operating rule (AGENTS.md)
 ├── skills/               # Runbook for Git-preregistered evaluations (preregistered-eval/SKILL.md)
 ├── examples/             # Workspace epistemic.json and prereg-manifest.toml templates
 ├── assets/               # Pure-path SVG favicon, emblem logo, and 1280x640 OpenGraph card
 ├── benchmarks/           # Warm decide() & cold subprocess latency harness (bench_epistemic.py)
-├── tests/                # 61 stdlib unittest tests covering provenance, claims, clock, 12-check prereg, adapters & hygiene
+├── tests/                # 72 stdlib unittest tests covering vault lock, trials, hurdle, Gemini CLI, provenance, claims, clock, prereg & hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hydration, wire contracts & benchmarks)
 ```
 
@@ -254,9 +285,9 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete module topol
 
 | Package | Lifecycle Boundary | Deterministic Guarantee (`0` LLM Tokens) |
 |---|---|---|
-| [`model-router`](https://github.com/lusignan/model-router) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
+| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` | 8-stage subagent role routing, Layer-3 POLA, `Builder != Auditor` clean-room AST audit packets, JSONL replay & dual-window 429 failover |
 | [`execution-governor`](https://github.com/lusignan/execution-governor) | `PreInvocation` / `PreToolUse` / `Stop` | Cross-repo CPU/RAM lease broker, live RSS process-group watchdog, SHA-256 preflight gate, Dual-ETA clock & shell-hang firewall |
-| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** | `PreToolUse` / `Stop` / CI | Session numeric-provenance verification, query-first absence guards & 12-check Git-preregistered experiment auditing |
+| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout data vault lock, monotonic trial counter + deflated hurdle, session numeric-provenance verification, query-first absence guards & Git-preregistered experiment auditing |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / Merge CLI | Comment/docstring-invariant AST symbol diffing, `<25 ms` 1-hop reverse test index & detached `git worktree` trial-merge receipts |
 | [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `pre-commit` | `merge=union` Retained-Anchor archival rotation across unmerged branches & SHA-256 frozen-shard immutability checks |
 

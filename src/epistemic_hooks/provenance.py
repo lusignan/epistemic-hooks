@@ -25,6 +25,7 @@ EDIT_WRITE_TOOLS: frozenset[str] = frozenset(
         "edit_file",
         "write_file",
         "write_to_file",
+        "replace",
         "replace_file_content",
         "multi_replace_file_content",
     }
@@ -35,6 +36,7 @@ SHELL_COMMAND_TOOLS: frozenset[str] = frozenset(
         "Bash",
         "run_command",
         "execute_command",
+        "run_shell_command",
     }
 )
 
@@ -639,7 +641,7 @@ def extract_write_intents(
             )
         ]
 
-    if effective_tool in ("Edit", "edit_file", "replace_file_content"):
+    if effective_tool in ("Edit", "edit_file", "replace", "replace_file_content"):
         old_str = _first_str(tool_args, ("old_string", "Target", "TargetContent"))
         new_str = _first_str(tool_args, ("new_string", "Replacement", "ReplacementContent"))
         existing = _read_existing_file(target_path, cwd=cwd)

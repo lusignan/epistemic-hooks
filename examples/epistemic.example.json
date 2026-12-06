@@ -73,6 +73,14 @@
   ],
   "require_owner_quotes_on_attribution": true,
   "routes_ledger_heading": "## Verified Routes",
+  "vault_globs": [
+    "data/holdout/**"
+  ],
+  "vault_unlock_receipt": ".agents/state/vault_unlock.json",
+  "eval_command_patterns": [
+    "run_eval\\.py"
+  ],
+  "trial_ledger_path": ".agents/state/epistemic_trials.jsonl",
   "enabled_guards": {
     "numeric_provenance": true,
     "clock_sanity": true,
@@ -80,7 +88,8 @@
     "absence_claims": true,
     "empirical_recall": true,
     "attribution_quotes": true,
-    "unreachable_routes": true
+    "unreachable_routes": true,
+    "holdout_vault": true
   },
   "check_report": {
     "strict_reader": false,
@@ -101,6 +110,11 @@
     "min_internal_share": 0.0,
     "min_external_sources": 0,
     "min_measured_grade_share": 0.0,
-    "allow_unpaired_deltas": false
+    "allow_unpaired_deltas": false,
+    "trial_count": 0,
+    "require_deflated_hurdle": false,
+    "hurdle_alpha": 0.05,
+    "min_distinct_sources": 0,
+    "temporal_cutoff_utc": ""
   }
 }

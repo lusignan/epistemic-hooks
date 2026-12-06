@@ -18,6 +18,7 @@ min_internal_sources = 1
 min_external_share = 0.0
 min_internal_share = 0.0
 min_measured_grade_share = 0.0
+min_distinct_sources = 0
 
 [git]
 registration_globs = [
@@ -41,3 +42,11 @@ min_iterations = 0
 
 [deltas]
 allow_unpaired_deltas = false
+
+[trials]
+trial_count = 0
+require_deflated_hurdle = false
+hurdle_alpha = 0.05
+
+[temporal]
+temporal_cutoff_utc = ""

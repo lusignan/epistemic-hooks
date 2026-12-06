@@ -7,9 +7,15 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from .adapters import HookDecision, decide, evaluate_payload, fail_open_response
-from .config import EpistemicConfig, _load_json_layer
-from .prereg import audit_report, format_report_audit
+from .adapters import (
+    HookDecision,
+    decide,
+    evaluate_payload,
+    fail_open_response,
+    write_vault_unlock_receipt,
+)
+from .config import EpistemicConfig, _load_config_file_layer, load_config
+from .prereg import append_trial_record, audit_report, format_report_audit
 
 
 def format_explanation(decision: HookDecision) -> str:
@@ -36,6 +42,24 @@ def format_explanation(decision: HookDecision) -> str:
 
 
 def _sample_explain_payload(harness: str, event: str) -> dict[str, Any]:
+    if harness == "gemini-cli":
+        if event == "AfterTool":
+            return {
+                "hook_event_name": "AfterTool",
+                "tool_name": "run_shell_command",
+                "tool_input": {"command": "pytest -q"},
+            }
+        if event == "BeforeToolSelection":
+            return {"hook_event_name": "BeforeToolSelection"}
+        return {
+            "hook_event_name": "BeforeTool",
+            "tool_name": "replace",
+            "tool_input": {
+                "file_path": "STATUS.md",
+                "old_string": "p99 latency: pending",
+                "new_string": "p99 latency: 142.85 ms",
+            },
+        }
     if harness == "claude-code":
         if event in ("Stop", "SubagentStop"):
             return {
@@ -81,13 +105,22 @@ def _run_explain(argv: list[str]) -> int:
     parser.add_argument("--explain", action="store_true", help="Explain hook decision.")
     parser.add_argument(
         "--harness",
-        choices=("auto", "antigravity", "claude-code"),
+        choices=("auto", "antigravity", "claude-code", "gemini-cli"),
         default="auto",
         help="Harness wire schema (default: auto).",
     )
     parser.add_argument(
         "--event",
-        choices=("", "PreToolUse", "Stop", "SubagentStop"),
+        choices=(
+            "",
+            "PreToolUse",
+            "PostToolUse",
+            "Stop",
+            "SubagentStop",
+            "BeforeTool",
+            "AfterTool",
+            "BeforeToolSelection",
+        ),
         default="",
         help="Optional hook event override.",
     )
@@ -127,10 +160,12 @@ def _run_explain(argv: list[str]) -> int:
                 return 2
         else:
             effective_harness = "antigravity" if args.harness == "auto" else args.harness
-            payload = _sample_explain_payload(effective_harness, args.event or "PreToolUse")
+            default_event = "BeforeTool" if effective_harness == "gemini-cli" else "PreToolUse"
+            payload = _sample_explain_payload(effective_harness, args.event or default_event)
     else:
         effective_harness = "antigravity" if args.harness == "auto" else args.harness
-        payload = _sample_explain_payload(effective_harness, args.event or "PreToolUse")
+        default_event = "BeforeTool" if effective_harness == "gemini-cli" else "PreToolUse"
+        payload = _sample_explain_payload(effective_harness, args.event or default_event)
 
     decision = evaluate_payload(
         payload,
@@ -207,7 +242,7 @@ def _run_check_report(argv: list[str]) -> int:
     loaded_cfg: EpistemicConfig | None = None
     if config_path is not None:
         warnings: list[str] = []
-        loaded_cfg = _load_json_layer(
+        loaded_cfg = _load_config_file_layer(
             EpistemicConfig.default(),
             config_path,
             warnings,
@@ -230,6 +265,87 @@ def _run_check_report(argv: list[str]) -> int:
     return audit.exit_code
 
 
+def _run_record_trial(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="epistemic-hooks record-trial",
+        description="Append a monotonic trial entry to the git-reset-proof trial ledger.",
+    )
+    parser.add_argument("--cwd", default="", help="Workspace directory (default: current directory).")
+    parser.add_argument("--label", default="", help="Optional trial label or description.")
+    parser.add_argument("--metric", default="", help="Optional observed metric value.")
+    parser.add_argument(
+        "--status",
+        choices=("", "keep", "discard"),
+        default="",
+        help="Optional trial disposition (keep or discard).",
+    )
+    parser.add_argument("--command", default="", help="Optional command string hashed for cmd_sha256.")
+    args = parser.parse_args(argv)
+
+    root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    if not root.is_dir():
+        print(f"Error: working directory not found: {args.cwd}", file=sys.stderr)
+        return 2
+
+    conf = load_config(cwd=str(root))
+    ledger_cfg = Path(conf.trial_ledger_path)
+    ledger_path = ledger_cfg if ledger_cfg.is_absolute() else (root / ledger_cfg)
+
+    row = append_trial_record(
+        ledger_path,
+        cmd=args.command,
+        label=args.label,
+        metric=args.metric,
+        status=args.status,
+    )
+    out = dict(row)
+    out["ledger_path"] = str(ledger_path)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def _run_unlock_vault(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="epistemic-hooks unlock-vault",
+        description="Write an atomic holdout-vault unlock receipt for authorized evaluation.",
+    )
+    parser.add_argument("--cwd", default="", help="Workspace directory (default: current directory).")
+    parser.add_argument("--reason", required=True, help="Explicit reason authorizing holdout access.")
+    parser.add_argument(
+        "--single-use",
+        action="store_true",
+        help="Mark receipt single-use so the first authorized vault access consumes it.",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.reason.strip():
+        print("Error: --reason must be a non-empty string.", file=sys.stderr)
+        return 2
+
+    root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    if not root.is_dir():
+        print(f"Error: working directory not found: {args.cwd}", file=sys.stderr)
+        return 2
+
+    conf = load_config(cwd=str(root))
+    receipt_cfg = Path(conf.vault_unlock_receipt)
+    receipt_path = receipt_cfg if receipt_cfg.is_absolute() else (root / receipt_cfg)
+
+    receipt = write_vault_unlock_receipt(
+        receipt_path,
+        reason=args.reason,
+        single_use=args.single_use,
+    )
+    out = dict(receipt)
+    out["receipt_path"] = str(receipt_path)
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def _run_stdin_hook() -> int:
     try:
         raw = sys.stdin.read()
@@ -245,8 +361,15 @@ def _run_stdin_hook() -> int:
     try:
         parsed = json.loads(stripped)
     except ValueError:
-        # Fail-open on malformed JSON; detect Claude Code hint if present.
-        if '"hook_event_name"' in stripped or '"tool_name"' in stripped or '"stop_hook_active"' in stripped:
+        # Fail-open on malformed JSON; detect Claude Code or Gemini CLI hints if present.
+        if (
+            '"hook_event_name"' in stripped
+            or '"tool_name"' in stripped
+            or '"stop_hook_active"' in stripped
+            or '"BeforeTool"' in stripped
+            or '"AfterTool"' in stripped
+            or '"BeforeToolSelection"' in stripped
+        ):
             print("{}")
         else:
             print(json.dumps({"decision": "allow"}))
@@ -265,11 +388,17 @@ def _run_stdin_hook() -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Primary CLI entrypoint supporting stdin hooks, --explain, and check-report."""
+    """Primary CLI entrypoint supporting stdin hooks, --explain, check-report, record-trial, and unlock-vault."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     if args_list and args_list[0] == "check-report":
         return _run_check_report(args_list[1:])
+
+    if args_list and args_list[0] == "record-trial":
+        return _run_record_trial(args_list[1:])
+
+    if args_list and args_list[0] == "unlock-vault":
+        return _run_unlock_vault(args_list[1:])
 
     if "--explain" in args_list:
         return _run_explain(args_list)
@@ -277,9 +406,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--help" in args_list or "-h" in args_list:
         print(
             "Usage:\n"
-            "  epistemic-hooks                        Read hook JSON from stdin and write decision JSON\n"
-            "  epistemic-hooks --explain [options]    Inspect hook classification and wire output\n"
-            "  epistemic-hooks check-report [options] Validate Git-preregistered experiment report\n"
+            "  epistemic-hooks                         Read hook JSON from stdin and write decision JSON\n"
+            "  epistemic-hooks --explain [options]     Inspect hook classification and wire output\n"
+            "  epistemic-hooks check-report [options]  Validate Git-preregistered experiment report\n"
+            "  epistemic-hooks record-trial [options]  Append a monotonic trial entry to the trial ledger\n"
+            "  epistemic-hooks unlock-vault [options]  Write an atomic holdout-vault unlock receipt\n"
         )
         return 0
 

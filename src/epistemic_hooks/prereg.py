@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import math
+import os
 import re
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .clock import parse_iso_timestamp
 from .config import (
@@ -16,6 +20,12 @@ from .config import (
     ReportConfig,
     glob_to_regex,
     load_config,
+)
+from .config import (
+    load_toml_text as load_toml_text,
+)
+from .config import (
+    parse_toml_subset as parse_toml_subset,
 )
 from .provenance import _contains_figure_with_boundary, extract_decimal_figures
 from .transcript import strip_fenced_code_blocks
@@ -222,6 +232,10 @@ class CheckResult:
     summary: str
     evidence: tuple[str, ...] = ()
 
+    @property
+    def check_id(self) -> str:
+        return self.name
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -280,154 +294,112 @@ class ReportAudit:
         }
 
 
-def _strip_toml_comment(line: str) -> str:
-    in_single = False
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-        elif ch == '"' and not in_single:
-            in_double = not in_double
-        elif ch == "#" and not in_single and not in_double:
-            return line[:idx]
-    return line
+_EULER_MASCHERONI: float = 0.5772156649015329
+_MAX_EVIDENCE_SCAN_BYTES: int = 2 * 1024 * 1024
 
 
-def _split_toml_items(body: str) -> list[str]:
-    items: list[str] = []
-    cur: list[str] = []
-    depth = 0
-    in_single = False
-    in_double = False
-    escaped = False
-    for ch in body:
-        if escaped:
-            cur.append(ch)
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            cur.append(ch)
-            escaped = True
-            continue
-        if ch == "'" and not in_double:
-            in_single = not in_single
-            cur.append(ch)
-            continue
-        if ch == '"' and not in_single:
-            in_double = not in_double
-            cur.append(ch)
-            continue
-        if not in_single and not in_double:
-            if ch in ("[", "{"):
-                depth += 1
-            elif ch in ("]", "}"):
-                depth -= 1
-            elif ch == "," and depth == 0:
-                piece = "".join(cur).strip()
-                if piece:
-                    items.append(piece)
-                cur = []
-                continue
-        cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        items.append(tail)
-    return items
+def _lock_file(fd: int) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
 
 
-def _parse_toml_value(raw: str) -> Any:
-    val = raw.strip()
-    if not val:
-        return ""
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+def _unlock_file(fd: int) -> None:
+    if sys.platform != "win32":
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _count_trials_from_bytes(raw: bytes) -> int:
+    max_index = 0
+    valid_rows = 0
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
         try:
-            return json.loads(val)
+            obj = json.loads(stripped.decode("utf-8", errors="replace"))
         except ValueError:
-            return val[1:-1]
-    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
-        return val[1:-1]
-    if val == "true":
-        return True
-    if val == "false":
-        return False
-    if val.startswith("[") and val.endswith("]"):
-        inner = val[1:-1].strip()
-        if not inner:
-            return []
-        return [_parse_toml_value(part) for part in _split_toml_items(inner)]
-    if val.startswith("{") and val.endswith("}"):
-        inner = val[1:-1].strip()
-        tbl: dict[str, Any] = {}
-        if inner:
-            for item in _split_toml_items(inner):
-                if "=" in item:
-                    k, v = item.split("=", 1)
-                    tbl[k.strip().strip('"').strip("'")] = _parse_toml_value(v)
-        return tbl
-    clean_num = val.replace("_", "")
-    if re.fullmatch(r"[+-]?\d+", clean_num):
-        return int(clean_num)
-    if re.fullmatch(r"[+-]?\d+\.\d+(?:[eE][+-]?\d+)?", clean_num):
-        return float(clean_num)
-    return val
-
-
-def parse_toml_subset(text: str) -> dict[str, Any]:
-    """Pure-stdlib Python 3.9+ TOML subset parser supporting tables, arrays, strings, and scalars."""
-    root: dict[str, Any] = {}
-    current: dict[str, Any] = root
-    lines = text.splitlines()
-    idx = 0
-    total = len(lines)
-    while idx < total:
-        cleaned = _strip_toml_comment(lines[idx]).strip()
-        idx += 1
-        if not cleaned:
             continue
-        if cleaned.startswith("[") and cleaned.endswith("]") and not cleaned.startswith("[["):
-            section_path = [seg.strip().strip('"').strip("'") for seg in cleaned[1:-1].split(".")]
-            target = root
-            for seg in section_path:
-                if not seg:
-                    continue
-                nxt = target.get(seg)
-                if not isinstance(nxt, dict):
-                    nxt = {}
-                    target[seg] = nxt
-                target = nxt
-            current = target
+        if not isinstance(obj, dict):
             continue
-        if "=" not in cleaned:
-            continue
-        key_raw, val_raw = cleaned.split("=", 1)
-        key = key_raw.strip().strip('"').strip("'")
-        val_buf = val_raw.strip()
-        # Handle multi-line arrays cleanly.
-        while val_buf.startswith("[") and val_buf.count("[") > val_buf.count("]") and idx < total:
-            next_line = _strip_toml_comment(lines[idx]).strip()
-            idx += 1
-            if next_line:
-                val_buf = val_buf + " " + next_line
-        current[key] = _parse_toml_value(val_buf)
-    return root
+        valid_rows += 1
+        t_idx = obj.get("trial_index")
+        if isinstance(t_idx, int) and not isinstance(t_idx, bool) and t_idx > max_index:
+            max_index = t_idx
+    return max(max_index, valid_rows)
 
 
-def load_toml_text(text: str) -> dict[str, Any]:
-    """Load TOML using stdlib tomllib when available, else pure-stdlib parse_toml_subset."""
-    if sys.version_info >= (3, 11):
+def read_trial_count(ledger_path: Path) -> int:
+    """Return the monotonic cumulative trial count K from a JSONL trial ledger."""
+    if not ledger_path.is_file():
+        return 0
+    try:
+        return _count_trials_from_bytes(ledger_path.read_bytes())
+    except OSError:
+        return 0
+
+
+def append_trial_record(
+    ledger_path: Path,
+    *,
+    cmd: str = "",
+    label: str = "",
+    metric: str = "",
+    status: str = "",
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Atomically append one monotonic trial row to the JSONL ledger outside git reset scope."""
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+    ts_dt = (now if now is not None else dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    ts_utc = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    hash_input = cmd if cmd else f"manual:{label}:{metric}:{status}"
+    cmd_sha256 = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+
+    with ledger_path.open("a+b") as fh:
+        _lock_file(fh.fileno())
         try:
-            import tomllib
-        except ModuleNotFoundError:
-            return parse_toml_subset(text)
-        return dict(tomllib.loads(text))
-    return parse_toml_subset(text)
+            fh.seek(0)
+            prev_k = _count_trials_from_bytes(fh.read())
+            next_k = prev_k + 1
+            row: dict[str, Any] = {
+                "trial_index": next_k,
+                "timestamp_utc": ts_utc,
+                "cmd_sha256": cmd_sha256,
+            }
+            if label:
+                row["label"] = label
+            if metric:
+                row["metric"] = metric
+            if status:
+                row["status"] = status
+            encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+            fh.seek(0, os.SEEK_END)
+            fh.write(encoded)
+            fh.flush()
+            os.fsync(fh.fileno())
+        finally:
+            _unlock_file(fh.fileno())
+    return row
+
+
+def compute_deflated_z_hurdle(k_trials: int, alpha: float = 0.05) -> float:
+    """Compute the multiple-testing deflated normal z-hurdle for k_trials at level alpha."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    import statistics
+
+    norm = statistics.NormalDist()
+    z_alpha = norm.inv_cdf(1.0 - alpha)
+    if k_trials <= 1:
+        return z_alpha
+    e_max = (
+        (1.0 - _EULER_MASCHERONI) * norm.inv_cdf(1.0 - 1.0 / k_trials)
+        + _EULER_MASCHERONI * norm.inv_cdf(1.0 - 1.0 / (k_trials * math.e))
+    )
+    return e_max + z_alpha
 
 
 def parse_markdown_sections(text: str) -> tuple[MarkdownSection, ...]:
@@ -2387,6 +2359,479 @@ def _check_paired_quantities_in_deltas(
     )
 
 
+_TRIAL_DISCLOSURE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"\b(?:cumulative\s+|total\s+)?trials?(?:\s+(?:run|tested|evaluated|completed|count|explored))?"
+        r"(?:\s*\(\s*k\s*\))?\s*[:=]\s*(\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9_])(?:k_trials|trial_count|n_trials|k)\s*[:=]\s*(\d+)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(r"\b(\d+)\s+(?:cumulative\s+|total\s+)?trials?\b", re.IGNORECASE),
+)
+_TRIAL_TABLE_LABEL_RE = re.compile(
+    r"^(?:(?:cumulative|total)\s+)?(?:trials?(?:\s*\(\s*k\s*\))?|trial[_\s]+count|k_trials|n_trials|k)$",
+    re.IGNORECASE,
+)
+_Z_STAT_PROSE_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(?:observed|reported|empirical|measured|achieved)\s+)?"
+    r"(?:test\s+statistic(?:\s*\(\s*[zt]\s*\))?"
+    r"|[zt][-_\s]?(?:score|stat(?:istic)?)"
+    r"|\|\s*z\s*\|"
+    r"|z)"
+    r"\s*(?:[:=](?![=<>])|\bof\b)\s*([+-]?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_Z_STAT_HEADER_RE = re.compile(
+    r"^(?:(?:observed|reported|empirical)\s+)?(?:test\s+statistic(?:\s*\(\s*[zt]\s*\))?"
+    r"|[zt][-_\s]?(?:score|stat(?:istic)?)|\|\s*z\s*\||z)$",
+    re.IGNORECASE,
+)
+_HURDLE_CONTEXT_RE = re.compile(
+    r"\b(?:hurdle|threshold|critical|required|minimum|min|deflated|cutoff|target|"
+    r"z_hurdle|z_crit|z_alpha|z_req|z_threshold|z_min)\b",
+    re.IGNORECASE,
+)
+_NULL_OR_NEGATIVE_VERDICT_RE = re.compile(
+    r"(?:\b(?:null\s+(?:result|verdict|finding|outcome|effect)|"
+    r"negative\s+(?:result|verdict|finding|outcome)|"
+    r"verdict\s*[:=-]\s*(?:no|null|negative|fail|failed|reject|rejected|falsified|inconclusive|not\s+supported)|"
+    r"hypothesis\s+(?:was\s+)?(?:rejected|falsified|not\s+supported|refuted)|"
+    r"(?:did\s+not|does\s+not|failed\s+to|fails\s+to)\s+(?:clear|exceed|reach|meet|pass|survive)\b|"
+    r"no\s+(?:statistically\s+)?significant\s+(?:improvement|gain|lift|effect|difference|reduction)|"
+    r"not\s+statistically\s+significant|"
+    r"insufficient\s+evidence\s+to\s+(?:reject\s+the\s+null|claim|adopt|promote)|"
+    r"do\s+not\s+(?:adopt|promote|ship|deploy))\b|"
+    r"(?:^|\n)[ \t]*(?:no|null|negative)[ \t]*[:,])",
+    re.IGNORECASE,
+)
+_RAW_EXTERNAL_URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s<>\"'`\)\]]+", re.IGNORECASE)
+_DOI_URI_RE = re.compile(r"\bdoi:\s*10\.\d{4,9}/[^\s<>\"'`\)\]]+", re.IGNORECASE)
+_ARXIV_URI_RE = re.compile(r"\barxiv:\s*\d{4}\.\d{4,5}(?:v\d+)?\b", re.IGNORECASE)
+_MULTI_PART_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
+    {
+        "co.uk",
+        "org.uk",
+        "ac.uk",
+        "gov.uk",
+        "me.uk",
+        "net.uk",
+        "com.au",
+        "org.au",
+        "edu.au",
+        "gov.au",
+        "net.au",
+        "co.jp",
+        "or.jp",
+        "ne.jp",
+        "ac.jp",
+        "go.jp",
+        "com.br",
+        "org.br",
+        "gov.br",
+        "com.cn",
+        "org.cn",
+        "co.nz",
+        "co.in",
+        "co.za",
+        "co.kr",
+        "com.sg",
+        "com.mx",
+        "github.io",
+        "gitlab.io",
+        "readthedocs.io",
+        "pages.dev",
+        "netlify.app",
+        "vercel.app",
+        "blogspot.com",
+        "wordpress.com",
+        "substack.com",
+    }
+)
+_ISO_DATE_OR_TS_RE = re.compile(
+    r"(?<!\d)(\d{4}-\d{2}-\d{2}"
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:\s*(?:Z|[+-]\d{2}:?\d{2}|UTC|GMT|PST|PDT|MST|MDT|CST|CDT|EST|EDT))?)?)(?!\d)"
+)
+_ISO_DATE_ONLY_RE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
+_TEMPORAL_SCAN_EXTENSIONS: frozenset[str] = _TEXT_LOG_EXTENSIONS | frozenset({".md"})
+
+
+def _extract_disclosed_trial_counts(
+    cleaned_report: str,
+    tables: tuple[MarkdownTable, ...],
+) -> list[int]:
+    counts: list[int] = []
+    for rx in _TRIAL_DISCLOSURE_RES:
+        for match in rx.finditer(cleaned_report):
+            try:
+                val = int(match.group(1))
+            except ValueError:
+                continue
+            if val > 0:
+                counts.append(val)
+    for tbl in tables:
+        for row in tbl.rows:
+            if len(row) < 2:
+                continue
+            label = row[0].strip(" `*_")
+            if _TRIAL_TABLE_LABEL_RE.match(label):
+                m_num = re.search(r"\b(\d+)\b", row[1])
+                if m_num is not None:
+                    val = int(m_num.group(1))
+                    if val > 0:
+                        counts.append(val)
+    return counts
+
+
+def _extract_reported_z_stats(
+    cleaned_report: str,
+    tables: tuple[MarkdownTable, ...],
+) -> list[float]:
+    stats: list[float] = []
+    for line in cleaned_report.splitlines():
+        for match in _Z_STAT_PROSE_RE.finditer(line):
+            start = match.start()
+            # Inspect the current clause preceding the match for hurdle/threshold labels.
+            clause_start = max(0, start - 48)
+            prefix = line[clause_start:start]
+            for sep in (";", ",", "(", "|"):
+                sep_idx = prefix.rfind(sep)
+                if sep_idx != -1:
+                    prefix = prefix[sep_idx + 1 :]
+            if _HURDLE_CONTEXT_RE.search(prefix) is not None:
+                continue
+            try:
+                stats.append(float(match.group(1)))
+            except ValueError:
+                continue
+
+    for tbl in tables:
+        z_cols: list[int] = []
+        for c_idx, header in enumerate(tbl.headers):
+            clean_h = header.strip(" `*_")
+            if _HURDLE_CONTEXT_RE.search(clean_h) is not None:
+                continue
+            if _Z_STAT_HEADER_RE.match(clean_h) is not None:
+                z_cols.append(c_idx)
+        for row in tbl.rows:
+            for c_idx in z_cols:
+                if c_idx < len(row):
+                    m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", row[c_idx])
+                    if m_num is not None:
+                        try:
+                            stats.append(float(m_num.group(1)))
+                        except ValueError:
+                            continue
+            if len(row) >= 2:
+                label = row[0].strip(" `*_")
+                if (
+                    _HURDLE_CONTEXT_RE.search(label) is None
+                    and _Z_STAT_HEADER_RE.match(label) is not None
+                ):
+                    m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", row[1])
+                    if m_num is not None:
+                        try:
+                            stats.append(float(m_num.group(1)))
+                        except ValueError:
+                            continue
+    return stats
+
+
+def _check_deflated_trial_hurdle(
+    report_text: str,
+    tables: tuple[MarkdownTable, ...],
+    cr_cfg: ReportConfig,
+    ledger_trial_count: int,
+) -> CheckResult:
+    cleaned_report = strip_fenced_code_blocks(report_text)
+    disclosed_counts = _extract_disclosed_trial_counts(cleaned_report, tables)
+    resolved_k = max(cr_cfg.trial_count, ledger_trial_count)
+    if resolved_k <= 0:
+        if disclosed_counts:
+            resolved_k = max(disclosed_counts)
+        else:
+            return CheckResult(
+                name="deflated_trial_hurdle",
+                status="fail",
+                summary="Deflated trial hurdle required, but no cumulative trial count K was recorded or disclosed.",
+                evidence=(
+                    f"config_trial_count={cr_cfg.trial_count}",
+                    f"ledger_trial_count={ledger_trial_count}",
+                ),
+            )
+
+    hurdle = compute_deflated_z_hurdle(resolved_k, cr_cfg.hurdle_alpha)
+    max_disclosed = max(disclosed_counts) if disclosed_counts else 0
+    k_disclosed_ok = max_disclosed >= resolved_k
+    z_values = _extract_reported_z_stats(cleaned_report, tables)
+    best_z = max(z_values) if z_values else None
+    has_null_verdict = _NULL_OR_NEGATIVE_VERDICT_RE.search(cleaned_report) is not None
+    clears_hurdle = best_z is not None and best_z + 1e-9 >= hurdle
+
+    failures: list[str] = []
+    if not disclosed_counts:
+        failures.append(f"Report does not disclose cumulative trial count K={resolved_k}.")
+    elif not k_disclosed_ok:
+        failures.append(
+            f"Report discloses K={max_disclosed}, below cumulative recorded K={resolved_k} "
+            f"(config={cr_cfg.trial_count}, ledger={ledger_trial_count})."
+        )
+
+    if not clears_hurdle and not has_null_verdict:
+        if best_z is None:
+            failures.append(
+                f"No reported test statistic z found to compare against deflated hurdle "
+                f"{hurdle:.4f} (K={resolved_k}, alpha={cr_cfg.hurdle_alpha}), and no explicit "
+                "null/negative verdict declared."
+            )
+        else:
+            failures.append(
+                f"Reported test statistic z={best_z:.4f} < deflated hurdle {hurdle:.4f} "
+                f"(K={resolved_k}, alpha={cr_cfg.hurdle_alpha}) without explicit null/negative verdict."
+            )
+
+    meta_ev = (
+        f"K={resolved_k} (config={cr_cfg.trial_count}, ledger={ledger_trial_count}, disclosed_max={max_disclosed})",
+        f"deflated_z_hurdle={hurdle:.4f} (alpha={cr_cfg.hurdle_alpha})",
+        f"reported_z={best_z:.4f}" if best_z is not None else "reported_z=(none)",
+        f"explicit_null_verdict={has_null_verdict}",
+    )
+
+    if failures:
+        return CheckResult(
+            name="deflated_trial_hurdle",
+            status="fail",
+            summary=failures[0],
+            evidence=tuple(failures + list(meta_ev)),
+        )
+
+    if clears_hurdle and best_z is not None:
+        summary = (
+            f"Reported z={best_z:.4f} clears deflated hurdle {hurdle:.4f} "
+            f"with cumulative K={resolved_k} disclosed."
+        )
+    else:
+        summary = (
+            f"Explicit null/negative verdict recorded with cumulative K={resolved_k} disclosed "
+            f"(deflated hurdle={hurdle:.4f})."
+        )
+    return CheckResult(
+        name="deflated_trial_hurdle",
+        status="pass",
+        summary=summary,
+        evidence=meta_ev,
+    )
+
+
+def _canonical_source_origin(raw_uri: str) -> str:
+    cleaned = raw_uri.strip().strip("<>\"'`").rstrip(".,;:!?)]}'\"")
+    if not cleaned:
+        return ""
+    low = cleaned.lower()
+    if low.startswith("doi:"):
+        return "doi.org"
+    if low.startswith("arxiv:"):
+        return "arxiv.org"
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in ("http", "https", "ftp"):
+        return ""
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host in ("localhost", "127.0.0.1", "0.0.0.0", "::1"):
+        return ""
+    if ":" in host or all(ch.isdigit() or ch == "." for ch in host):
+        return host
+    for prefix in ("www.", "m.", "mobile.", "amp."):
+        while host.startswith(prefix):
+            host = host[len(prefix) :]
+    labels = [part for part in host.split(".") if part]
+    if len(labels) <= 2:
+        return ".".join(labels)
+    last_two = ".".join(labels[-2:])
+    if last_two in _MULTI_PART_PUBLIC_SUFFIXES:
+        return ".".join(labels[-3:])
+    return last_two
+
+
+def _check_source_independence(
+    report_text: str,
+    cr_cfg: ReportConfig,
+) -> CheckResult:
+    cleaned_report = strip_fenced_code_blocks(report_text)
+    raw_uris: list[str] = []
+    for m_link in _MD_LINK_RE.finditer(cleaned_report):
+        raw_uris.append(m_link.group(1))
+    for m_url in _RAW_EXTERNAL_URL_RE.finditer(cleaned_report):
+        raw_uris.append(m_url.group(0))
+    for m_doi in _DOI_URI_RE.finditer(cleaned_report):
+        raw_uris.append(m_doi.group(0))
+    for m_arx in _ARXIV_URI_RE.finditer(cleaned_report):
+        raw_uris.append(m_arx.group(0))
+
+    origins = sorted({orig for uri in raw_uris if (orig := _canonical_source_origin(uri))})
+    ev = (
+        f"Distinct origins ({len(origins)}): {', '.join(origins[:15]) or '(none)'}",
+        f"Required min_distinct_sources={cr_cfg.min_distinct_sources}",
+    )
+    if len(origins) < cr_cfg.min_distinct_sources:
+        return CheckResult(
+            name="source_independence",
+            status="fail",
+            summary=(
+                f"External citations span {len(origins)} distinct canonical origin(s); "
+                f"required >= {cr_cfg.min_distinct_sources}."
+            ),
+            evidence=ev,
+        )
+    return CheckResult(
+        name="source_independence",
+        status="pass",
+        summary=(
+            f"External citations span {len(origins)} distinct canonical origin(s) "
+            f"(>= {cr_cfg.min_distinct_sources})."
+        ),
+        evidence=ev,
+    )
+
+
+def _parse_cutoff_utc(raw_cutoff: str) -> dt.datetime | None:
+    cleaned = raw_cutoff.strip()
+    if not cleaned:
+        return None
+    m_date = _ISO_DATE_ONLY_RE.match(cleaned)
+    if m_date is not None:
+        try:
+            return dt.datetime(
+                int(m_date.group(1)),
+                int(m_date.group(2)),
+                int(m_date.group(3)),
+                23,
+                59,
+                59,
+                999999,
+                tzinfo=dt.timezone.utc,
+            )
+        except ValueError:
+            return None
+    parsed = parse_iso_timestamp(cleaned, default_tz=dt.timezone.utc)
+    if parsed is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _scan_text_against_cutoff(
+    text: str,
+    label: str,
+    cutoff_utc: dt.datetime,
+    cutoff_raw: str,
+) -> tuple[int, list[str]]:
+    checked = 0
+    violations: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in _ISO_DATE_OR_TS_RE.finditer(line):
+            token = match.group(1).strip()
+            m_date = _ISO_DATE_ONLY_RE.match(token)
+            if m_date is not None:
+                try:
+                    ts_utc = dt.datetime(
+                        int(m_date.group(1)),
+                        int(m_date.group(2)),
+                        int(m_date.group(3)),
+                        0,
+                        0,
+                        0,
+                        tzinfo=dt.timezone.utc,
+                    )
+                except ValueError:
+                    continue
+            else:
+                parsed = parse_iso_timestamp(token, default_tz=dt.timezone.utc)
+                if parsed is None:
+                    continue
+                ts_utc = parsed.astimezone(dt.timezone.utc)
+            checked += 1
+            if ts_utc > cutoff_utc:
+                violations.append(f"{label}:L{lineno}: {token} exceeds temporal_cutoff_utc ({cutoff_raw})")
+    return checked, violations
+
+
+def _check_temporal_cutoff(
+    report_text: str,
+    logs_dir: Path,
+    brief_path: Path,
+    report_path: Path,
+    manifest_path: Path | None,
+    cr_cfg: ReportConfig,
+) -> CheckResult:
+    cutoff_raw = cr_cfg.temporal_cutoff_utc.strip()
+    cutoff_utc = _parse_cutoff_utc(cutoff_raw)
+    if cutoff_utc is None:
+        return CheckResult(
+            name="temporal_cutoff",
+            status="fail",
+            summary=f"Invalid temporal_cutoff_utc value: {cutoff_raw!r}.",
+            evidence=(f"Unparseable ISO-8601 temporal cutoff: {cutoff_raw}",),
+        )
+
+    total_checked = 0
+    violations: list[str] = []
+
+    rep_checked, rep_vios = _scan_text_against_cutoff(
+        strip_fenced_code_blocks(report_text),
+        report_path.name,
+        cutoff_utc,
+        cutoff_raw,
+    )
+    total_checked += rep_checked
+    violations.extend(rep_vios)
+
+    excluded_exact: set[Path] = {brief_path.resolve(), report_path.resolve()}
+    if manifest_path is not None and manifest_path.is_file():
+        excluded_exact.add(manifest_path.resolve())
+
+    if logs_dir.is_dir():
+        logs_res = logs_dir.resolve()
+        for item in sorted(logs_res.rglob("*")):
+            if not item.is_file():
+                continue
+            item_res = item.resolve()
+            if item_res in excluded_exact:
+                continue
+            if item.suffix.lower() not in _TEMPORAL_SCAN_EXTENSIONS:
+                continue
+            try:
+                if item_res.stat().st_size > _MAX_EVIDENCE_SCAN_BYTES:
+                    continue
+                text = item_res.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            rel_label = item.relative_to(logs_res).as_posix()
+            ev_checked, ev_vios = _scan_text_against_cutoff(
+                text,
+                f"logs/{rel_label}",
+                cutoff_utc,
+                cutoff_raw,
+            )
+            total_checked += ev_checked
+            violations.extend(ev_vios)
+
+    if violations:
+        return CheckResult(
+            name="temporal_cutoff",
+            status="fail",
+            summary=f"{len(violations)} ISO-8601 timestamp(s) exceed temporal_cutoff_utc ({cutoff_raw}).",
+            evidence=tuple(violations[:12]),
+        )
+    return CheckResult(
+        name="temporal_cutoff",
+        status="pass",
+        summary=f"All {total_checked} ISO-8601 timestamp(s) are at or before temporal_cutoff_utc ({cutoff_raw}).",
+        evidence=(f"temporal_cutoff_utc={cutoff_raw}",),
+    )
+
+
 def _normalize_manifest_suffixes(raw: Any, fallback: tuple[str, ...]) -> tuple[str, ...]:
     if not isinstance(raw, list):
         return fallback
@@ -2425,6 +2870,11 @@ def _resolve_check_report_settings(
     min_internal_sources = base.min_internal_sources
     min_measured_grade_share = base.min_measured_grade_share
     allow_unpaired_deltas = base.allow_unpaired_deltas
+    trial_count = base.trial_count
+    require_deflated_hurdle = base.require_deflated_hurdle
+    hurdle_alpha = base.hurdle_alpha
+    min_distinct_sources = base.min_distinct_sources
+    temporal_cutoff_utc = base.temporal_cutoff_utc
 
     for key in ("report", "check_report", "experiment"):
         sec = manifest.get(key)
@@ -2433,6 +2883,20 @@ def _resolve_check_report_settings(
                 strict_reader = sec["strict_reader"]
             if isinstance(sec.get("allow_unpaired_deltas"), bool):
                 allow_unpaired_deltas = sec["allow_unpaired_deltas"]
+            raw_tc = sec.get("trial_count")
+            if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) and raw_tc >= 0:
+                trial_count = raw_tc
+            if isinstance(sec.get("require_deflated_hurdle"), bool):
+                require_deflated_hurdle = sec["require_deflated_hurdle"]
+            raw_alpha = sec.get("hurdle_alpha")
+            if isinstance(raw_alpha, (int, float)) and not isinstance(raw_alpha, bool) and 0.0 < float(raw_alpha) < 1.0:
+                hurdle_alpha = float(raw_alpha)
+            raw_mds = sec.get("min_distinct_sources")
+            if isinstance(raw_mds, int) and not isinstance(raw_mds, bool) and raw_mds >= 0:
+                min_distinct_sources = raw_mds
+            raw_cut = sec.get("temporal_cutoff_utc")
+            if isinstance(raw_cut, str) and raw_cut.strip():
+                temporal_cutoff_utc = raw_cut.strip()
 
     prov_cfg = manifest.get("provenance")
     if isinstance(prov_cfg, dict):
@@ -2443,6 +2907,9 @@ def _resolve_check_report_settings(
         raw_skew = prov_cfg.get("clock_skew_tolerance_seconds")
         if isinstance(raw_skew, int) and not isinstance(raw_skew, bool) and raw_skew >= 0:
             clock_skew_tolerance_seconds = raw_skew
+        raw_cut = prov_cfg.get("temporal_cutoff_utc")
+        if isinstance(raw_cut, str) and raw_cut.strip():
+            temporal_cutoff_utc = raw_cut.strip()
 
     logs_cfg = manifest.get("logs")
     if isinstance(logs_cfg, dict):
@@ -2499,6 +2966,27 @@ def _resolve_check_report_settings(
             raw_msh = sec.get("min_measured_grade_share")
             if isinstance(raw_msh, (int, float)) and not isinstance(raw_msh, bool) and 0.0 <= float(raw_msh) <= 1.0:
                 min_measured_grade_share = float(raw_msh)
+            raw_mds = sec.get("min_distinct_sources")
+            if isinstance(raw_mds, int) and not isinstance(raw_mds, bool) and raw_mds >= 0:
+                min_distinct_sources = raw_mds
+
+    for key in ("trials", "hurdle"):
+        sec = manifest.get(key)
+        if isinstance(sec, dict):
+            raw_tc = sec.get("trial_count")
+            if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) and raw_tc >= 0:
+                trial_count = raw_tc
+            if isinstance(sec.get("require_deflated_hurdle"), bool):
+                require_deflated_hurdle = sec["require_deflated_hurdle"]
+            raw_alpha = sec.get("hurdle_alpha")
+            if isinstance(raw_alpha, (int, float)) and not isinstance(raw_alpha, bool) and 0.0 < float(raw_alpha) < 1.0:
+                hurdle_alpha = float(raw_alpha)
+
+    temp_cfg = manifest.get("temporal")
+    if isinstance(temp_cfg, dict):
+        raw_cut = temp_cfg.get("temporal_cutoff_utc", temp_cfg.get("cutoff_utc"))
+        if isinstance(raw_cut, str) and raw_cut.strip():
+            temporal_cutoff_utc = raw_cut.strip()
 
     deltas_cfg = manifest.get("deltas")
     if isinstance(deltas_cfg, dict) and isinstance(deltas_cfg.get("allow_unpaired_deltas"), bool):
@@ -2523,6 +3011,11 @@ def _resolve_check_report_settings(
         min_internal_sources=min_internal_sources,
         min_measured_grade_share=min_measured_grade_share,
         allow_unpaired_deltas=allow_unpaired_deltas,
+        trial_count=trial_count,
+        require_deflated_hurdle=require_deflated_hurdle,
+        hurdle_alpha=hurdle_alpha,
+        min_distinct_sources=min_distinct_sources,
+        temporal_cutoff_utc=temporal_cutoff_utc,
     )
 
 
@@ -2570,7 +3063,7 @@ def audit_report(
         cr_cfg,
     )
 
-    checks = (
+    checks_list: list[CheckResult] = [
         _check_answer_first(brief_text, report_text, sections, manifest),
         _check_evidence_grades(report_text, tables, manifest),
         _check_baseline_reproduced(brief_text, report_text, manifest),
@@ -2619,14 +3112,46 @@ def audit_report(
             sections,
             allow_unpaired_deltas=cr_cfg.allow_unpaired_deltas,
         ),
-    )
+    ]
+
+    if cr_cfg.require_deflated_hurdle or cr_cfg.trial_count > 0:
+        ledger_cfg_path = Path(effective_config.trial_ledger_path)
+        ledger_path = (
+            ledger_cfg_path
+            if ledger_cfg_path.is_absolute()
+            else (resolved_root / ledger_cfg_path)
+        )
+        ledger_trial_count = read_trial_count(ledger_path)
+        checks_list.append(
+            _check_deflated_trial_hurdle(
+                report_text,
+                tables,
+                cr_cfg,
+                ledger_trial_count,
+            )
+        )
+
+    if cr_cfg.min_distinct_sources > 0:
+        checks_list.append(_check_source_independence(report_text, cr_cfg))
+
+    if cr_cfg.temporal_cutoff_utc.strip():
+        checks_list.append(
+            _check_temporal_cutoff(
+                report_text,
+                resolved_logs,
+                resolved_brief,
+                resolved_report,
+                manifest_path,
+                cr_cfg,
+            )
+        )
 
     return ReportAudit(
         brief_path=str(resolved_brief),
         report_path=str(resolved_report),
         logs_dir=str(resolved_logs),
         repo_root=str(resolved_root),
-        checks=checks,
+        checks=tuple(checks_list),
         strict_reader=cr_cfg.strict_reader,
     )
 

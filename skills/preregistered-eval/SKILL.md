@@ -23,7 +23,17 @@ git add experiments/<slug>/hypothesis.md experiments/<slug>/run_eval.py
 git commit -m "prereg(<slug>): lock hypothesis and baseline criteria"
 ```
 
-## 2. Run the Evaluation & Capture Primary Logs
+## 2. Protect Holdout Vaults & Track Cumulative Trials (`K`)
+
+Configure `vault_globs` and `eval_command_patterns` in `.agents/epistemic.toml`, `.agents/epistemic.json`, or `pyproject.toml` (`[tool.epistemic-hooks]`) so exploratory iterations cannot leak holdout data and every evaluation run increments the `git reset`-proof trial ledger (`.agents/state/epistemic_trials.jsonl`):
+
+```bash
+# Record manual evaluation trials alongside automatic PostToolUse/AfterTool tracking
+epistemic-hooks record-trial --label "candidate-v1" --metric "0.842" --status keep
+
+# Unlock the holdout vault only once for final preregistered evaluation
+epistemic-hooks unlock-vault --reason "Final locked holdout evaluation" --single-use
+```
 
 Execute the committed script, writing outputs strictly inside the declared logs directory (for example `experiments/<slug>/logs/`):
 
@@ -35,7 +45,7 @@ Verify that every number you intend to report appears verbatim in tool output du
 
 ## 3. Author an Answer-First Report (`REPORT.md`)
 
-Structure `experiments/<slug>/REPORT.md` to satisfy all 12 deterministic triaged (`pass` / `fail` / `needs_reader`) checks in `epistemic-hooks check-report`:
+Structure `experiments/<slug>/REPORT.md` to satisfy all 12 core deterministic triaged (`pass` / `fail` / `needs_reader`) checks plus any enabled v0.2.0 rigor checks in `epistemic-hooks check-report`:
 
 1. **Answer First (`answer_first`):** Open immediately after the `# Title` with a direct verdict answering the brief's primary question (citing the primary measured result and pass/fail outcome before methods or background).
 2. **Graded External Sources (`evidence_grades`):** Any table citing external papers, docs, or prior benchmarks must include a `Grade` column with values strictly in `measured`, `argued`, or `asserted` (or the custom grades declared in `prereg-manifest.toml`).
@@ -49,6 +59,9 @@ Structure `experiments/<slug>/REPORT.md` to satisfy all 12 deterministic triaged
 10. **Early-Stop Justification (`early_stop_justification`):** Whenever a minimum compute budget (`min_budget_hours`) or iteration floor (`min_iterations`) is declared and the run stops early, include a closing early-stop section explaining why further compute would not change conclusions and addressing every open question from the brief/manifest.
 11. **Evidence Mix Balance (`evidence_mix_balance`):** Maintain configured external/internal source counts, shares, and measured-grade shares (and avoid 100% `asserted` external citations).
 12. **Row-Level Paired Quantities in Deltas (`paired_quantities_in_deltas`):** Populate paired baseline and candidate numeric cells on every row reporting a delta (unless `allow_unpaired_deltas` or an explicit `paired quantities omitted` / `pre-computed delta` / `single-series delta` note is present).
+13. **Deflated Trial Hurdle (`deflated_trial_hurdle`, opt-in via `require_deflated_hurdle` or `trial_count > 0`):** Disclose cumulative trials `K = max(trial_count, ledger_trial_count)` and report a test statistic `z >= compute_deflated_z_hurdle(K, hurdle_alpha)` (or declare an explicit null/negative verdict).
+14. **Source Independence (`source_independence`, opt-in via `min_distinct_sources > 0`):** Ensure cited external URLs/URIs span at least `min_distinct_sources` distinct canonical host/domain origins.
+15. **Temporal Cutoff (`temporal_cutoff`, opt-in via `temporal_cutoff_utc`):** Ensure zero ISO-8601 timestamps in the report or evidence logs exceed the declared `temporal_cutoff_utc` horizon.
 
 ## 4. Commit Outputs and Verify with `check-report`
 
