@@ -500,6 +500,20 @@ def matches_governed_doc(
     return _matches_any_glob(norm, is_rel, globs)
 
 
+def resolve_shared_state_root(cwd: str) -> Path | None:
+    """Resolve the shared main repository root for state files across linked git worktrees."""
+    cleaned = cwd.strip()
+    if not cleaned:
+        return None
+    start = Path(cleaned)
+    repo_root, main_repo = _resolve_git_worktree_roots(start)
+    if main_repo is not None:
+        return main_repo
+    if repo_root is not None:
+        return repo_root
+    return start
+
+
 def _resolve_git_worktree_roots(start_dir: Path) -> tuple[Path | None, Path | None]:
     """Return (worktree_or_repo_root, main_repo_root_if_linked_worktree)."""
     try:
@@ -1226,6 +1240,10 @@ def _merge_config_dict(
             warnings,
             base.query_tool_names,
         )
+        if len(query_tool_names) == 0:
+            warnings.append(
+                f"{origin}: 'query_tool_names' is empty; default read/search tools will not satisfy query-first checks"
+            )
 
     absence_claim_patterns = base.absence_claim_patterns
     if "absence_claim_patterns" in data:

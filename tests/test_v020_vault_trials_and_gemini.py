@@ -936,6 +936,76 @@ class TestV020TrialCounterHurdleAndReportChecks(unittest.TestCase):
             row = append_trial_record(repo / ".agents/state/ts_test.jsonl", cmd="run", now=now_dt)
             self.assertEqual(row["timestamp_utc"], "2026-11-28T10:15:00Z")
 
+    def test_linked_worktree_persists_trials_to_main_repo_and_warns_on_empty_lists(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            main_repo = base / "main_repo"
+            wt_dir = base / "linked_wt"
+            (main_repo / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+            (main_repo / ".agents").mkdir(parents=True)
+            (main_repo / ".agents/epistemic.json").write_text(
+                json.dumps(
+                    {
+                        "vault_globs": ["vault/**"],
+                        "eval_command_patterns": [r"\beval_suite\.py\b"],
+                        "trial_ledger_path": ".agents/state/epistemic_trials.jsonl",
+                        "vault_unlock_receipt": ".agents/state/vault_unlock.json",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            wt_dir.mkdir(parents=True)
+            (wt_dir / ".git").write_text(
+                f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt1'}\n",
+                encoding="utf-8",
+            )
+
+            # PostToolUse eval inside linked worktree persists to main_repo's shared ledger!
+            post_dec = evaluate_payload(
+                {
+                    "hookEventName": "PostToolUse",
+                    "cwd": str(wt_dir),
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "python3 eval_suite.py --fold 1"},
+                    },
+                }
+            )
+            self.assertIn("trials.recorded", post_dec.rule_ids)
+            main_ledger = main_repo / ".agents/state/epistemic_trials.jsonl"
+            self.assertTrue(main_ledger.is_file())
+            self.assertFalse((wt_dir / ".agents/state/epistemic_trials.jsonl").exists())
+
+            # Main-repo vault unlock receipt authorizes holdout reads inside linked worktree
+            write_vault_unlock_receipt(
+                main_repo / ".agents/state/vault_unlock.json",
+                reason="Final holdout evaluation",
+                single_use=True,
+            )
+            pre_dec = evaluate_payload(
+                {
+                    "hookEventName": "PreToolUse",
+                    "cwd": str(wt_dir),
+                    "toolCall": {
+                        "name": "read_file",
+                        "args": {"Path": str(wt_dir / "vault" / "holdout.csv")},
+                    },
+                }
+            )
+            self.assertEqual(pre_dec.action, "allow")
+
+            # Empty query_tool_names emits an explicit config_warning, while empty vault_globs stays clean
+            warn_repo = base / "warn_repo"
+            (warn_repo / ".agents").mkdir(parents=True)
+            (warn_repo / ".agents/epistemic.json").write_text(
+                json.dumps({"query_tool_names": [], "vault_globs": []}),
+                encoding="utf-8",
+            )
+            warn_cfg = load_config(cwd=str(warn_repo))
+            joined = "\n".join(warn_cfg.config_warnings)
+            self.assertIn("query_tool_names", joined)
+            self.assertNotIn("vault_globs", joined)
+
 
 if __name__ == "__main__":
     unittest.main()

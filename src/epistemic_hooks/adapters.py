@@ -27,6 +27,7 @@ from .config import (
     load_config,
     matches_governed_doc,
     matches_path_globs,
+    resolve_shared_state_root,
 )
 from .provenance import (
     EDIT_WRITE_TOOLS,
@@ -387,7 +388,13 @@ def _resolve_vault_receipt_path(conf: EpistemicConfig, cwd: str) -> Path | None:
         return p
     if not cwd:
         return None
-    return Path(cwd) / p
+    local_p = Path(cwd) / p
+    if local_p.is_file():
+        return local_p
+    shared_root = resolve_shared_state_root(cwd)
+    if shared_root is not None:
+        return shared_root / p
+    return local_p
 
 
 def _check_and_consume_vault_receipt(
@@ -575,10 +582,11 @@ def _evaluate_post_tool_use(
                 ledger_raw = conf.trial_ledger_path.strip()
                 if ledger_raw:
                     raw_path = Path(ledger_raw)
+                    shared_root = resolve_shared_state_root(cwd) if cwd else None
                     ledger_p: Path | None = (
                         raw_path
                         if raw_path.is_absolute()
-                        else (Path(cwd) / raw_path if cwd else None)
+                        else (shared_root / raw_path if shared_root is not None else None)
                     )
                     if ledger_p is not None:
                         from .prereg import append_trial_record
