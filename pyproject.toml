@@ -5,19 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "epistemic-hooks"
 version = "0.2.0"
-description = "PreToolUse holdout-vault locks, session decimal/citation provenance checks, deflated trial hurdles & 15-check Git ancestry eval auditor"
+description = "Zero-token holdout-directory locks, stdout numeric/citation checks, multi-trial pass hurdles & 15-check Git eval ancestry auditor"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.9"
 authors = [{ name = "Zac de Lusignan" }]
 keywords = [
+    "claude-code",
+    "antigravity",
+    "gemini-cli",
     "ai-agents",
     "llm-evals",
     "ai-evaluation",
     "provenance",
-    "claude-code",
-    "gemini-cli",
-    "antigravity",
     "zero-dependencies",
     "developer-tools",
 ]
