@@ -383,6 +383,17 @@ def canonicalize_posix_path(path_str: str) -> str:
     return collapsed
 
 
+def _is_abs_path(path_str: str) -> bool:
+    """Return True if path_str is an absolute POSIX, UNC, or Windows drive-letter path."""
+    if not path_str:
+        return False
+    if path_str.startswith(("/", "\\\\")):
+        return True
+    if len(path_str) >= 3 and path_str[0].isalpha() and path_str[1] == ":" and path_str[2] in ("\\", "/"):
+        return True
+    return os.path.isabs(path_str)
+
+
 def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
     """Normalize a file path to canonical POSIX style relative to cwd when possible.
 
@@ -398,7 +409,7 @@ def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
         try:
             base_real = Path(os.path.realpath(cwd))
             expanded = os.path.expanduser(raw)
-            cand_raw = expanded if os.path.isabs(expanded) else os.path.join(str(base_real), expanded)
+            cand_raw = expanded if _is_abs_path(expanded) else os.path.join(str(base_real), expanded)
             cand_real = Path(os.path.realpath(cand_raw))
             rel = cand_real.relative_to(base_real)
             return canonicalize_posix_path(rel.as_posix()), True
@@ -718,7 +729,7 @@ def directory_contains_vault_target(
 
     base_cwd = effective_cwd or workspace_cwd
     expanded_user = os.path.expanduser(cleaned)
-    if base_cwd and not os.path.isabs(expanded_user):
+    if base_cwd and not _is_abs_path(expanded_user):
         cand_abs_lex = os.path.normpath(os.path.join(base_cwd, expanded_user))
     else:
         cand_abs_lex = os.path.normpath(expanded_user)
@@ -762,7 +773,7 @@ def directory_contains_vault_target(
             rel_candidates.append(canon)
 
     if ws_real:
-        if cand_real == ws_real:
+        if os.path.normcase(cand_real) == os.path.normcase(ws_real):
             is_workspace_root = True
         else:
             try:
@@ -777,9 +788,13 @@ def directory_contains_vault_target(
     if ws_lex:
         cand_abs_posix = canonicalize_posix_path(cand_abs_lex)
         ws_lex_clean = ws_lex.rstrip("/")
-        if cand_abs_posix == ws_lex_clean:
+        if cand_abs_posix == ws_lex_clean or (
+            os.name == "nt" and cand_abs_posix.lower() == ws_lex_clean.lower()
+        ):
             is_workspace_root = True
-        elif cand_abs_posix.startswith(ws_lex_clean + "/"):
+        elif cand_abs_posix.startswith(ws_lex_clean + "/") or (
+            os.name == "nt" and cand_abs_posix.lower().startswith(ws_lex_clean.lower() + "/")
+        ):
             _add_rel(cand_abs_posix[len(ws_lex_clean) + 1 :])
     elif not workspace_cwd:
         if cand_lex_posix == ".":
@@ -959,7 +974,7 @@ def matches_path_globs(
             cwd_real = os.path.realpath(cwd)
             expanded_raw = os.path.expanduser(raw)
             cand_abs = (
-                expanded_raw if os.path.isabs(expanded_raw) else os.path.join(cwd_real, expanded_raw)
+                expanded_raw if _is_abs_path(expanded_raw) else os.path.join(cwd_real, expanded_raw)
             )
             cand_real = os.path.realpath(cand_abs)
             if cand_real:

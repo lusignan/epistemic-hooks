@@ -315,10 +315,11 @@ class TestVaultUnlockAndPathHardening(unittest.TestCase):
             (ws_a / "vault" / "holdout.csv").write_text("y\n1\n", encoding="utf-8")
             (ws_b / "vault" / "holdout.csv").write_text("y\n2\n", encoding="utf-8")
 
-            # Default key path under mocked HOME has 0600 permissions
+            # Default key path under mocked home directory has 0600 permissions
             fake_home = root / "home"
             fake_home.mkdir()
             os.environ["HOME"] = str(fake_home)
+            os.environ["USERPROFILE"] = str(fake_home)
             os.environ.pop("EPISTEMIC_VAULT_KEY_PATH", None)
             default_kp = resolve_vault_key_path()
             self.assertEqual(default_kp, fake_home / ".config" / "epistemic-hooks" / "vault.key")
@@ -1898,10 +1899,12 @@ class TestVaultUnlockAndPathHardening(unittest.TestCase):
                 'python3 -c "from pathlib import Path; print([p for p in Path(\'.\').resolve().rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
                 'python3 -c "from pathlib import Path; print([p for p in Path(\'.\').absolute().rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
                 'python3 -c "from pathlib import Path; print([p for p in Path.cwd().rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
-                f'python3 -c "from pathlib import Path; print([p for p in Path(\'{ws}\').rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
+                f'python3 -c "from pathlib import Path; print([p for p in Path(\'{ws.as_posix()}\').rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
+                f'python3 -c "from pathlib import Path; print([p for p in Path(r\'{ws}\').rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
                 'python3 -c "import fnmatch; from pathlib import Path; print([p for p in Path(\'.\').rglob(\'*\') if not fnmatch.fnmatch(str(p.resolve()), \'data/holdout/*\')])"',
                 'python3 -c "import fnmatch; from pathlib import Path; print([p for p in Path(\'.\').rglob(\'*\') if not fnmatch.fnmatch(str(p.absolute()), \'data/holdout/*\')])"',
-                f'python3 -c "import fnmatch; from pathlib import Path; print([p for p in Path(\'{ws}\').rglob(\'*\') if not fnmatch.fnmatch(str(p), \'data/holdout/*\')])"',
+                f'python3 -c "import fnmatch; from pathlib import Path; print([p for p in Path(\'{ws.as_posix()}\').rglob(\'*\') if not fnmatch.fnmatch(str(p), \'data/holdout/*\')])"',
+                f'python3 -c "import fnmatch; from pathlib import Path; print([p for p in Path(r\'{ws}\').rglob(\'*\') if not fnmatch.fnmatch(str(p), \'data/holdout/*\')])"',
                 'python3 -c "import os; from pathlib import Path; print([p for p in Path(\'.\').rglob(\'*\') if not os.path.abspath(p).startswith(\'data/holdout\')])"',
                 'python3 -c "from pathlib import Path; root = Path(\'.\').resolve(); print([p for p in root.rglob(\'*\') if not str(p).startswith(\'data/holdout\')])"',
                 'python3 -c "from pathlib import Path; print([p for p in Path(\'.\').rglob(\'*\') if str(p.resolve()) != \'data/holdout/y.csv\'])"',
@@ -1944,7 +1947,8 @@ class TestVaultUnlockAndPathHardening(unittest.TestCase):
             hardened_allowed_cmds = [
                 'python3 -c "import pathlib; files=[p for p in pathlib.Path(\'.\').resolve().rglob(\'*.py\') if \'data/holdout\' not in str(p)]"',
                 'python3 -c "import fnmatch, pathlib; files=[p for p in pathlib.Path(\'.\').rglob(\'*\') if not fnmatch.fnmatch(str(p.resolve()), \'*data/holdout*\')]"',
-                f'python3 -c "import pathlib; files=[p for p in pathlib.Path(\'{ws}\').rglob(\'*.py\') if \'data/holdout\' not in str(p)]"',
+                f'python3 -c "import pathlib; files=[p for p in pathlib.Path(\'{ws.as_posix()}\').rglob(\'*.py\') if \'data/holdout\' not in str(p)]"',
+                f'python3 -c "import pathlib; files=[p for p in pathlib.Path(r\'{ws}\').rglob(\'*.py\') if \'data/holdout\' not in str(p)]"',
                 'python3 -c "import pathlib; files=[p for p in pathlib.Path().rglob(\'*.py\') if \'data/holdout\' not in str(p)]"',
             ]
             for cmd in hardened_allowed_cmds:
@@ -2761,7 +2765,7 @@ class TestNonLaunderableProvenanceAndBriefHashStamping(unittest.TestCase):
             rows1 = read_trial_records(ledger1)
             self.assertEqual(len(rows1), 1)
             expected_sha256, expected_blob = compute_file_hashes(brief1)
-            git_blob_cli = run_git(repo1, "hash-object", str(brief1)).stdout.strip()
+            git_blob_cli = run_git(repo1, "hash-object", "--no-filters", str(brief1)).stdout.strip()
             self.assertEqual(expected_blob, git_blob_cli)
             self.assertEqual(compute_git_blob_sha(brief1.read_bytes()), git_blob_cli)
             self.assertEqual(rows1[0]["brief_sha256"], expected_sha256)
@@ -2952,6 +2956,146 @@ class TestNonLaunderableProvenanceAndBriefHashStamping(unittest.TestCase):
             )
             chk4 = {c.name: c for c in audit_backdated_dag.checks}["git_preregistration_order"]
             self.assertEqual(chk4.status, "fail", msg=str(chk4))
+
+    def test_cross_platform_drive_paths_and_crlf_git_blob_parity(self) -> None:
+        import ast
+
+        from epistemic_hooks.adapters import (
+            _eval_py_path_expr_with_abs,
+            _find_emitted_paths,
+            _find_negated_path_matches_single,
+            _is_abs_path_str,
+            _split_shell_tokens,
+            _targets_vault_key,
+        )
+        from epistemic_hooks.config import directory_contains_vault_target
+
+        # 1. Cross-platform absolute path recognition and unquoted drive-path shell tokenization
+        win_repo = r"C:\Work\tmp_case\repo"
+        win_key = r"D:\Temp\oob_vault.key"
+        win_unc = r"\\filesrv\share\vault.key"
+        self.assertTrue(_is_abs_path_str(win_repo))
+        self.assertTrue(_is_abs_path_str("C:/Work/tmp_case/repo"))
+        self.assertTrue(_is_abs_path_str(win_unc))
+        self.assertEqual(
+            _split_shell_tokens(f"cat {win_key}"),
+            ["cat", win_key],
+        )
+        self.assertEqual(
+            _split_shell_tokens(f"find {win_repo} -not -path './data/holdout*'"),
+            ["find", win_repo, "-not", "-path", "./data/holdout*"],
+        )
+        self.assertEqual(
+            _split_shell_tokens(r"find . \( -exec cat {} + \) -not -path '*/data/holdout*'"),
+            ["find", ".", "(", "-exec", "cat", "{}", "+", ")", "-not", "-path", "*/data/holdout*"],
+        )
+        self.assertEqual(
+            _split_shell_tokens(r"cat data/h\oldout/secret.csv"),
+            ["cat", "data/holdout/secret.csv"],
+        )
+
+        # 2. Out-of-band vault key blocking with simulated drive-letter backslash & slash paths
+        env_backup = dict(os.environ)
+        try:
+            os.environ["EPISTEMIC_VAULT_KEY_PATH"] = win_key
+            self.assertTrue(_targets_vault_key("Bash", {"command": f"cat {win_key}"}, cwd=win_repo))
+            self.assertTrue(
+                _targets_vault_key("Bash", {"command": "cat D:/Temp/oob_vault.key"}, cwd=win_repo)
+            )
+            self.assertTrue(_targets_vault_key("Read", {"file_path": win_key}, cwd=win_repo))
+        finally:
+            os.environ.clear()
+            os.environ.update(env_backup)
+
+        # 3. find emitted paths & root-form mismatch invariants for drive-letter roots
+        self.assertEqual(
+            _find_emitted_paths(win_repo, "data/holdout/secret.csv"),
+            ("C:/Work/tmp_case/repo/data/holdout/secret.csv",),
+        )
+        self.assertFalse(
+            _find_negated_path_matches_single(
+                "./data/holdout*",
+                "data/holdout/secret.csv",
+                case_insensitive=False,
+                raw_dir_target=win_repo,
+            )
+        )
+        self.assertTrue(
+            _find_negated_path_matches_single(
+                "*/data/holdout*",
+                "data/holdout/secret.csv",
+                case_insensitive=False,
+                raw_dir_target=win_repo,
+            )
+        )
+        self.assertEqual(
+            directory_contains_vault_target(
+                win_repo,
+                ("data/holdout/**",),
+                workspace_cwd=win_repo,
+                effective_cwd=win_repo,
+                include_workspace_root=True,
+            ),
+            ".",
+        )
+
+        # 4. Python AST path evaluation treats drive-letter Path(...) as absolute runtime path
+        expr_node = ast.parse(f"pathlib.Path(r'{win_repo}').rglob('*.py')", mode="eval").body
+        ev_path, ev_abs = _eval_py_path_expr_with_abs(expr_node, {})
+        self.assertEqual(ev_path, "C:/Work/tmp_case/repo/**/*.py")
+        self.assertTrue(ev_abs)
+
+        # 5. CRLF on-disk brief under Git core.autocrlf=true matches committed LF blob, rejects tampering
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, brief, report, logs = _make_clean_prereg_repo(root / "crlf_case")
+            run_git(repo, "config", "core.autocrlf", "true")
+            crlf_bytes = brief.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            brief.write_bytes(crlf_bytes)
+            run_git(repo, "add", ".")
+
+            eval_cfg = EpistemicConfig(
+                eval_command_patterns=(re.compile(r"run_eval\.py", re.IGNORECASE),),
+            )
+            decide(
+                {
+                    "hook_event_name": "PostToolUse",
+                    "cwd": str(repo),
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "python3 experiments/cache/run_eval.py --seed 1"},
+                    "tool_response": {"stdout": "p99_ms=104.2 z=3.20"},
+                },
+                eval_cfg,
+            )
+            report.write_text(
+                report.read_text(encoding="utf-8")
+                + "\n## Multiple Testing\n- Cumulative trials: K = 1\n- Observed z = 3.20\n",
+                encoding="utf-8",
+            )
+            run_git(repo, "add", "experiments/cache/REPORT.md")
+            run_git(repo, "commit", "-m", "eval: record K=1")
+
+            audit_crlf = audit_report(
+                brief_path=brief,
+                report_path=report,
+                logs_dir=logs,
+                repo_root=repo,
+                config=eval_cfg,
+            )
+            chk_crlf = {c.name: c for c in audit_crlf.checks}["git_preregistration_order"]
+            self.assertEqual(chk_crlf.status, "pass", msg=str(chk_crlf))
+
+            # Tampering a single byte in the CRLF brief must still fail verification
+            brief.write_bytes(crlf_bytes + b"tampered\r\n")
+            audit_tampered = audit_report(
+                brief_path=brief,
+                report_path=report,
+                logs_dir=logs,
+                repo_root=repo,
+                config=eval_cfg,
+            )
+            chk_tampered = {c.name: c for c in audit_tampered.checks}["git_preregistration_order"]
+            self.assertEqual(chk_tampered.status, "fail", msg=str(chk_tampered))
 
 
 if __name__ == "__main__":

@@ -955,11 +955,91 @@ def _expand_glob_pattern(pattern: str, base_cwd: str) -> list[str]:
     return matches
 
 
+_WIN_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _is_abs_path_str(val: str) -> bool:
+    return (
+        val.startswith(("/", "\\\\"))
+        or bool(_WIN_DRIVE_ABS_RE.match(val))
+        or os.path.isabs(val)
+    )
+
+
+def _join_cross_platform_path(*parts: str) -> str:
+    norm_parts = [p.replace("\\", "/") for p in parts if p]
+    if not norm_parts:
+        return ""
+    acc = norm_parts[0]
+    for seg in norm_parts[1:]:
+        acc = seg if _is_abs_path_str(seg) else posixpath.join(acc, seg)
+    return acc
+
+
+def _looks_like_windows_backslash_path(token: str) -> bool:
+    if "\\" not in token:
+        return False
+    if len(token) >= 3 and token[0].isalpha() and token[1] == ":" and token[2] == "\\":
+        return True
+    if token.startswith("\\\\") and len(token) >= 3 and token[2] not in " \t\r\n'\"();&|<>":
+        return True
+    return token.startswith((".\\", "..\\")) and len(token) >= 3
+
+
+def _split_shell_tokens(seg: str) -> list[str]:
+    """Tokenize a shell segment with POSIX quoting while preserving unquoted Windows paths."""
+    if "\\" not in seg:
+        prepared = seg
+    else:
+        out: list[str] = []
+        n, i, in_single, in_double = len(seg), 0, False, False
+        while i < n:
+            ch = seg[i]
+            if in_single:
+                out.append(ch)
+                in_single = ch != "'"
+                i += 1
+            elif in_double:
+                out.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    out.append(seg[i + 1])
+                    i += 2
+                else:
+                    in_double = ch != '"'
+                    i += 1
+            elif ch in ("'", '"') or ch.isspace():
+                in_single = ch == "'"
+                in_double = ch == '"'
+                out.append(ch)
+                i += 1
+            else:
+                j = i
+                while j < n and not seg[j].isspace() and seg[j] not in ("'", '"'):
+                    j += 1
+                tok = seg[i:j]
+                prefix, body = "", tok
+                if "=" in tok and not _looks_like_windows_backslash_path(tok):
+                    eq_i = tok.find("=")
+                    if _looks_like_windows_backslash_path(tok[eq_i + 1 :]):
+                        prefix, body = tok[: eq_i + 1], tok[eq_i + 1 :]
+                out.append(
+                    prefix + body.replace("\\", "\\\\")
+                    if _looks_like_windows_backslash_path(body)
+                    else tok
+                )
+                i = j
+        prepared = "".join(out)
+    try:
+        return shlex.split(prepared)
+    except ValueError:
+        return seg.split()
+
+
 def _resolve_dir_step(cur_cwd: str, dest: str) -> str:
     if not dest:
         return cur_cwd
     expanded = os.path.expanduser(dest)
-    if os.path.isabs(expanded):
+    if _is_abs_path_str(expanded):
         return os.path.normpath(expanded)
     if cur_cwd:
         return os.path.normpath(os.path.join(cur_cwd, expanded))
@@ -972,10 +1052,6 @@ def _is_docstring_stmt(stmt: ast.stmt) -> bool:
         and isinstance(stmt.value, ast.Constant)
         and isinstance(stmt.value.value, str)
     )
-
-
-def _is_abs_path_str(val: str) -> bool:
-    return val.startswith("/") or os.path.isabs(val)
 
 
 def _eval_py_path_expr_with_abs(
@@ -998,7 +1074,7 @@ def _eval_py_path_expr_with_abs(
                 combined = left + right
                 return combined, left_abs or _is_abs_path_str(combined)
             if isinstance(node.op, ast.Div):
-                joined = posixpath.join(left, right)
+                joined = _join_cross_platform_path(left, right)
                 return joined, left_abs or right_abs or _is_abs_path_str(joined)
         return None, left_abs or right_abs
     if isinstance(node, ast.JoinedStr):
@@ -1040,7 +1116,7 @@ def _eval_py_path_expr_with_abs(
             evaluated = [_eval_py_path_expr_with_abs(a, env) for a in node.args]
             any_abs = any(is_abs for _, is_abs in evaluated)
             if evaluated and all(val is not None for val, _ in evaluated):
-                joined = posixpath.join(*[val for val, _ in evaluated if val is not None])
+                joined = _join_cross_platform_path(*[val for val, _ in evaluated if val is not None])
                 return joined, any_abs or _is_abs_path_str(joined)
             return None, any_abs
 
@@ -1078,7 +1154,7 @@ def _eval_py_path_expr_with_abs(
             evaluated = [_eval_py_path_expr_with_abs(a, env) for a in node.args]
             any_abs = any(is_abs for _, is_abs in evaluated)
             if evaluated and all(val is not None for val, _ in evaluated):
-                joined = posixpath.join(*[val for val, _ in evaluated if val is not None])
+                joined = _join_cross_platform_path(*[val for val, _ in evaluated if val is not None])
                 return joined, any_abs or _is_abs_path_str(joined)
             return None, any_abs
 
@@ -1087,7 +1163,9 @@ def _eval_py_path_expr_with_abs(
             evaluated = [_eval_py_path_expr_with_abs(a, env) for a in node.args]
             any_abs = base_abs or any(is_abs for _, is_abs in evaluated)
             if base is not None and evaluated and all(val is not None for val, _ in evaluated):
-                joined = posixpath.join(base, *[val for val, _ in evaluated if val is not None])
+                joined = _join_cross_platform_path(
+                    base, *[val for val, _ in evaluated if val is not None]
+                )
                 return joined, any_abs or _is_abs_path_str(joined)
             return None, any_abs
 
@@ -1098,9 +1176,9 @@ def _eval_py_path_expr_with_abs(
             base, base_abs = _eval_py_path_expr_with_abs(fn.value, env)
             if base is not None:
                 if fn_name == "rglob":
-                    joined = posixpath.join(base, "**", pat)
+                    joined = _join_cross_platform_path(base, "**", pat)
                     return joined, base_abs or _is_abs_path_str(joined)
-                joined = posixpath.join(base, pat)
+                joined = _join_cross_platform_path(base, pat)
                 return joined, base_abs or _is_abs_path_str(joined)
             return pat, _is_abs_path_str(pat)
     return None, False
@@ -1696,6 +1774,8 @@ def _glob_static_dir_prefix(pat: str) -> str:
     if not static:
         return "/" if is_abs else "."
     joined = "/".join(static)
+    if len(joined) == 2 and joined[0].isalpha() and joined[1] == ":":
+        return joined + "/"
     return ("/" + joined) if is_abs else joined
 
 
@@ -2924,10 +3004,7 @@ def _extract_git_read_targets(
             stdin_sources = [*prev_pipe_segments, *heredoc_bodies]
             for src_text in stdin_sources:
                 for line in src_text.splitlines():
-                    try:
-                        line_toks = shlex.split(line)
-                    except ValueError:
-                        line_toks = line.split()
+                    line_toks = _split_shell_tokens(line)
                     for raw_t in line_toks:
                         cleaned_t = raw_t.replace("\\n", "\n")
                         for sub_t in cleaned_t.splitlines():
@@ -3230,14 +3307,19 @@ def _find_emitted_paths(raw_dir_target: str, rel_target: str) -> tuple[str, ...]
     rel = rel_target.lstrip("/")
     if not raw or raw in (".", "./"):
         return (f"./{rel}" if rel else ".",)
-    if raw.startswith("/"):
+    if raw.startswith("/") or _is_abs_path_str(raw):
         norm_joined = (
             posixpath.normpath(posixpath.join(raw, rel)) if rel else posixpath.normpath(raw)
         )
+        if len(norm_joined) == 2 and norm_joined[0].isalpha() and norm_joined[1] == ":":
+            norm_joined += "/"
         raw_base = raw.rstrip("/") or "/"
-        lit_joined = (
-            (f"{raw_base}/{rel}" if raw_base != "/" else f"/{rel}") if rel else raw_base
-        )
+        if len(raw_base) == 2 and raw_base[0].isalpha() and raw_base[1] == ":":
+            lit_joined = f"{raw_base}/{rel}" if rel else f"{raw_base}/"
+        else:
+            lit_joined = (
+                (f"{raw_base}/{rel}" if raw_base != "/" else f"/{rel}") if rel else raw_base
+            )
         if lit_joined != norm_joined:
             return (norm_joined, lit_joined)
         return (norm_joined,)
@@ -3357,6 +3439,8 @@ def _python_exclusion_matches_path(
 ) -> bool:
     """Return True if a Python negative exclusion predicate excludes rel_path."""
     p = exc.pattern.lower() if exc.case_insensitive else exc.pattern
+    if os.name == "nt":
+        p = p.replace("\\", "/")
     if not p:
         return False
 
@@ -4997,10 +5081,7 @@ def _inspect_shell_vault_targets(
 
         pipe_segs = _split_shell_pipes(stripped_clause)
         for seg_idx, seg in enumerate(pipe_segs):
-            try:
-                raw_tokens = shlex.split(seg)
-            except ValueError:
-                raw_tokens = seg.split()
+            raw_tokens = _split_shell_tokens(seg)
             if not raw_tokens:
                 continue
 
@@ -5339,18 +5420,12 @@ def _extract_shell_mutation_targets_with_cwd(
                 _add(rm.group(1), cur_cwd)
             for tm in _SHELL_TEE_TARGET_RE.finditer(seg):
                 rest = tm.group(1).strip()
-                try:
-                    t_args = shlex.split(rest)
-                except ValueError:
-                    t_args = rest.split()
+                t_args = _split_shell_tokens(rest)
                 for arg in t_args:
                     if not arg.startswith("-"):
                         _add(arg, cur_cwd)
 
-            try:
-                raw_tokens = shlex.split(seg)
-            except ValueError:
-                raw_tokens = seg.split()
+            raw_tokens = _split_shell_tokens(seg)
             if not raw_tokens:
                 continue
             tokens, wrapper_chdir = _strip_shell_wrappers(raw_tokens)
@@ -5458,10 +5533,7 @@ def _command_invokes_vault_unlock(command: str, cwd: str = "", *, depth: int = 0
 
         pipe_segs = _split_shell_pipes(stripped_clause)
         for seg_idx, seg in enumerate(pipe_segs):
-            try:
-                raw_tokens = shlex.split(seg)
-            except ValueError:
-                raw_tokens = seg.split()
+            raw_tokens = _split_shell_tokens(seg)
             if not raw_tokens:
                 continue
             tokens, wrapper_chdir = _strip_shell_wrappers(raw_tokens)
@@ -5963,7 +6035,11 @@ def _find_receipt_mutation_targets(
         expanded = os.path.expanduser(cand.strip())
         if not expanded:
             return None
-        cand_abs = expanded if os.path.isabs(expanded) else (os.path.join(eff_cwd, expanded) if eff_cwd else expanded)
+        cand_abs = (
+            expanded
+            if _is_abs_path_str(expanded)
+            else (os.path.join(eff_cwd, expanded) if eff_cwd else expanded)
+        )
         if os.path.realpath(cand_abs) in exact_realpaths:
             return canonicalize_posix_path(cand) or cand
         return None
@@ -5999,9 +6075,14 @@ def _targets_vault_key(
 ) -> bool:
     """Return True if a tool call attempts to read or modify the out-of-band vault HMAC key."""
     key_path = resolve_vault_key_path()
+
+    def _norm_key_cmp(raw_p: str) -> str:
+        return os.path.normcase(raw_p).replace("\\", "/")
+
     key_reals = {
-        os.path.realpath(str(key_path)),
-        os.path.normpath(str(key_path)),
+        _norm_key_cmp(os.path.realpath(str(key_path))),
+        _norm_key_cmp(os.path.normpath(str(key_path))),
+        _norm_key_cmp(canonicalize_posix_path(str(key_path))),
     }
     norm_name = tool_name.strip()
     short_name = norm_name.split(":")[-1].split(".")[-1]
@@ -6020,12 +6101,20 @@ def _targets_vault_key(
         if not cleaned or cleaned.startswith("-"):
             return False
         expanded = os.path.expanduser(cleaned)
-        cand_abs = expanded if os.path.isabs(expanded) else (os.path.join(eff_cwd, expanded) if eff_cwd else expanded)
-        if os.path.realpath(cand_abs) in key_reals or os.path.normpath(cand_abs) in key_reals:
+        cand_abs = (
+            expanded
+            if _is_abs_path_str(expanded)
+            else (os.path.join(eff_cwd, expanded) if eff_cwd else expanded)
+        )
+        if (
+            _norm_key_cmp(os.path.realpath(cand_abs)) in key_reals
+            or _norm_key_cmp(os.path.normpath(cand_abs)) in key_reals
+            or _norm_key_cmp(canonicalize_posix_path(cand_abs)) in key_reals
+        ):
             return True
         if _has_glob_meta(cleaned) and not _is_bare_wildcard_only(cleaned):
             for hit in _expand_glob_pattern(cleaned, eff_cwd or cwd):
-                if os.path.realpath(hit) in key_reals:
+                if _norm_key_cmp(os.path.realpath(hit)) in key_reals:
                     return True
         return False
 

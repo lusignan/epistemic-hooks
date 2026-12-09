@@ -1074,6 +1074,15 @@ def _git_blob_sha_at_commit(repo_root: Path, commit_sha: str, rel_path: str) -> 
     return out.strip()
 
 
+def _git_blob_matches_disk(committed_blob: str, raw_bytes: bytes, raw_blob: str) -> bool:
+    """Return True if committed_blob matches raw on-disk bytes or LF-normalized CRLF text."""
+    if committed_blob == raw_blob:
+        return True
+    if b"\x00" not in raw_bytes and b"\r\n" in raw_bytes:
+        return committed_blob == compute_git_blob_sha(raw_bytes.replace(b"\r\n", b"\n"))
+    return False
+
+
 def _check_git_preregistration_order(
     repo_root: Path,
     brief_path: Path,
@@ -1281,15 +1290,18 @@ def _check_git_preregistration_order(
         except ValueError:
             audited_rel = brief_res.name
         try:
-            live_sha256, live_git_blob = compute_file_hashes(brief_res)
+            live_bytes = brief_res.read_bytes()
+            live_sha256 = hashlib.sha256(live_bytes).hexdigest()
+            live_git_blob = compute_git_blob_sha(live_bytes)
         except OSError:
+            live_bytes = b""
             live_sha256, live_git_blob = "", ""
 
         # Confirm committed Git blob of the brief matches the live on-disk blob as well.
         for r_rel, _, _, r_latest_sha, _ in reg_commits:
             if r_rel == audited_rel and live_git_blob:
                 committed_blob = _git_blob_sha_at_commit(root_res, r_latest_sha, r_rel)
-                if committed_blob and committed_blob != live_git_blob:
+                if committed_blob and not _git_blob_matches_disk(committed_blob, live_bytes, live_git_blob):
                     fail_evidence.append(
                         f"Committed Git blob mismatch for {r_rel}: commit {r_latest_sha[:10]} has "
                         f"{committed_blob[:12]}, disk has {live_git_blob[:12]}"
