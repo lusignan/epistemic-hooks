@@ -8,13 +8,19 @@ from pathlib import Path
 from typing import Any
 
 from .adapters import (
+    DEFAULT_VAULT_UNLOCK_TTL_SECONDS,
     HookDecision,
     decide,
     evaluate_payload,
     fail_open_response,
     write_vault_unlock_receipt,
 )
-from .config import EpistemicConfig, _load_config_file_layer, load_config
+from .config import (
+    EpistemicConfig,
+    _load_config_file_layer,
+    load_config,
+    resolve_shared_state_root,
+)
 from .prereg import append_trial_record, audit_report, format_report_audit
 
 
@@ -282,12 +288,31 @@ def _run_record_trial(argv: list[str]) -> int:
         help="Optional trial disposition (keep or discard).",
     )
     parser.add_argument("--command", default="", help="Optional command string hashed for cmd_sha256.")
+    parser.add_argument(
+        "--brief",
+        default="",
+        help="Optional preregistration brief path to hash and bind into this trial row.",
+    )
+    parser.add_argument(
+        "--z-stat",
+        type=float,
+        default=None,
+        help="Optional observed z-statistic to record in the trial ledger.",
+    )
     args = parser.parse_args(argv)
 
     root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
     if not root.is_dir():
         print(f"Error: working directory not found: {args.cwd}", file=sys.stderr)
         return 2
+
+    brief_p: Path | None = None
+    if args.brief:
+        cand_b = Path(args.brief)
+        brief_p = cand_b if cand_b.is_absolute() else (root / cand_b)
+        if not brief_p.is_file():
+            print(f"Error: brief file not found: {args.brief}", file=sys.stderr)
+            return 2
 
     conf = load_config(cwd=str(root))
     ledger_cfg = Path(conf.trial_ledger_path)
@@ -299,6 +324,9 @@ def _run_record_trial(argv: list[str]) -> int:
         label=args.label,
         metric=args.metric,
         status=args.status,
+        z_stat=args.z_stat,
+        brief_path=brief_p,
+        workspace_root=root,
     )
     out = dict(row)
     out["ledger_path"] = str(ledger_path)
@@ -311,7 +339,7 @@ def _run_unlock_vault(argv: list[str]) -> int:
 
     parser = argparse.ArgumentParser(
         prog="epistemic-hooks unlock-vault",
-        description="Write an atomic holdout-vault unlock receipt for authorized evaluation.",
+        description="Write an HMAC-authenticated holdout-vault unlock receipt for authorized evaluation.",
     )
     parser.add_argument("--cwd", default="", help="Workspace directory (default: current directory).")
     parser.add_argument("--reason", required=True, help="Explicit reason authorizing holdout access.")
@@ -320,10 +348,24 @@ def _run_unlock_vault(argv: list[str]) -> int:
         action="store_true",
         help="Mark receipt single-use so the first authorized vault access consumes it.",
     )
+    parser.add_argument(
+        "--ttl-seconds",
+        type=int,
+        default=DEFAULT_VAULT_UNLOCK_TTL_SECONDS,
+        help="Receipt validity duration in seconds when --expires-at is omitted.",
+    )
+    parser.add_argument(
+        "--expires-at",
+        default="",
+        help="Optional explicit ISO-8601 UTC expiry timestamp for the receipt.",
+    )
     args = parser.parse_args(argv)
 
     if not args.reason.strip():
         print("Error: --reason must be a non-empty string.", file=sys.stderr)
+        return 2
+    if args.ttl_seconds <= 0 and not args.expires_at.strip():
+        print("Error: --ttl-seconds must be a positive integer.", file=sys.stderr)
         return 2
 
     root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
@@ -334,12 +376,21 @@ def _run_unlock_vault(argv: list[str]) -> int:
     conf = load_config(cwd=str(root))
     receipt_cfg = Path(conf.vault_unlock_receipt)
     receipt_path = receipt_cfg if receipt_cfg.is_absolute() else (root / receipt_cfg)
+    shared_root = resolve_shared_state_root(str(root))
+    bound_workspace = shared_root if shared_root is not None else root
 
-    receipt = write_vault_unlock_receipt(
-        receipt_path,
-        reason=args.reason,
-        single_use=args.single_use,
-    )
+    try:
+        receipt = write_vault_unlock_receipt(
+            receipt_path,
+            reason=args.reason,
+            single_use=args.single_use,
+            workspace_root=bound_workspace,
+            expires_at=args.expires_at.strip() or None,
+            ttl_seconds=args.ttl_seconds,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     out = dict(receipt)
     out["receipt_path"] = str(receipt_path)
     print(json.dumps(out, indent=2))

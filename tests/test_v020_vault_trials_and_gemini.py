@@ -430,72 +430,86 @@ class TestV020HoldoutVaultAndConfigLoading(unittest.TestCase):
             )
             self.assertEqual(dec_quoted.action, "deny")
 
-            # CLI unlock-vault --single-use creates receipt; benign read does NOT consume it
+            # CLI unlock-vault --single-use creates HMAC-signed receipt; benign read does NOT consume it
+            key_file = Path(tmp) / "vault.key"
             env = {
                 **os.environ,
                 "PYTHONPATH": str(REPO_ROOT / "src"),
                 "EPISTEMIC_HOOKS_DISABLE_GLOBAL_CONFIG": "1",
+                "EPISTEMIC_VAULT_KEY_PATH": str(key_file),
             }
-            proc_unlock = subprocess.run(
-                [
-                    sys.executable,
-                    "-m",
-                    "epistemic_hooks",
-                    "unlock-vault",
-                    "--cwd",
-                    str(ws),
-                    "--reason",
-                    "Final preregistered evaluation",
-                    "--single-use",
-                ],
-                text=True,
-                capture_output=True,
-                env=env,
-                check=True,
-            )
-            unlock_out = json.loads(proc_unlock.stdout)
-            self.assertTrue(unlock_out["unlocked"])
-            self.assertTrue(unlock_out["single_use"])
-            self.assertFalse(unlock_out["consumed"])
+            prev_key_env = os.environ.get("EPISTEMIC_VAULT_KEY_PATH")
+            os.environ["EPISTEMIC_VAULT_KEY_PATH"] = str(key_file)
+            try:
+                proc_unlock = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "epistemic_hooks",
+                        "unlock-vault",
+                        "--cwd",
+                        str(ws),
+                        "--reason",
+                        "Final preregistered evaluation",
+                        "--single-use",
+                    ],
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=True,
+                )
+                unlock_out = json.loads(proc_unlock.stdout)
+                self.assertTrue(unlock_out["unlocked"])
+                self.assertTrue(unlock_out["single_use"])
+                self.assertFalse(unlock_out["consumed"])
+                self.assertEqual(len(unlock_out["hmac_sha256"]), 64)
+                self.assertTrue(unlock_out["nonce"])
+                self.assertTrue(unlock_out["expires_at"])
 
-            receipt_path = ws / cfg.vault_unlock_receipt
-            self.assertTrue(receipt_path.is_file())
+                receipt_path = ws / cfg.vault_unlock_receipt
+                self.assertTrue(receipt_path.is_file())
 
-            # Benign read leaves receipt unconsumed
-            evaluate_payload(
-                {
+                # Benign read leaves receipt unconsumed
+                evaluate_payload(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "cwd": str(ws),
+                        "tool_name": "Read",
+                        "tool_input": {"file_path": "README.md"},
+                    },
+                    cfg,
+                )
+                self.assertFalse(json.loads(receipt_path.read_text(encoding="utf-8"))["consumed"])
+
+                # First vault read is ALLOWED and atomically marks consumed=True
+                vault_req = {
                     "hook_event_name": "PreToolUse",
                     "cwd": str(ws),
                     "tool_name": "Read",
-                    "tool_input": {"file_path": "README.md"},
-                },
-                cfg,
-            )
-            self.assertFalse(json.loads(receipt_path.read_text(encoding="utf-8"))["consumed"])
+                    "tool_input": {"file_path": "docs/../vault/holdout.csv"},
+                }
+                dec_first = evaluate_payload(vault_req, cfg)
+                self.assertEqual(dec_first.action, "allow")
+                consumed_data = json.loads(receipt_path.read_text(encoding="utf-8"))
+                self.assertTrue(consumed_data["consumed"])
+                self.assertIn("consumed_utc", consumed_data)
 
-            # First vault read is ALLOWED and atomically marks consumed=True
-            vault_req = {
-                "hook_event_name": "PreToolUse",
-                "cwd": str(ws),
-                "tool_name": "Read",
-                "tool_input": {"file_path": "docs/../vault/holdout.csv"},
-            }
-            dec_first = evaluate_payload(vault_req, cfg)
-            self.assertEqual(dec_first.action, "allow")
-            consumed_data = json.loads(receipt_path.read_text(encoding="utf-8"))
-            self.assertTrue(consumed_data["consumed"])
-            self.assertIn("consumed_utc", consumed_data)
+                # Second vault read is DENIED because single-use receipt is already consumed
+                dec_second = evaluate_payload(vault_req, cfg)
+                self.assertEqual(dec_second.action, "deny")
+                self.assertIn("vault.holdout_access_denied", dec_second.rule_ids)
+                self.assertNotIn("unlock-vault", dec_second.reason)
 
-            # Second vault read is DENIED because single-use receipt is already consumed
-            dec_second = evaluate_payload(vault_req, cfg)
-            self.assertEqual(dec_second.action, "deny")
-            self.assertIn("vault.holdout_access_denied", dec_second.rule_ids)
-
-            # Multi-use receipt (single_use=False) allows repeated accesses without consuming
-            write_vault_unlock_receipt(receipt_path, reason="Multi-pass audit", single_use=False)
-            self.assertEqual(evaluate_payload(vault_req, cfg).action, "allow")
-            self.assertEqual(evaluate_payload(vault_req, cfg).action, "allow")
-            self.assertFalse(json.loads(receipt_path.read_text(encoding="utf-8"))["consumed"])
+                # Multi-use receipt (single_use=False) allows repeated accesses without consuming
+                write_vault_unlock_receipt(receipt_path, reason="Multi-pass audit", single_use=False)
+                self.assertEqual(evaluate_payload(vault_req, cfg).action, "allow")
+                self.assertEqual(evaluate_payload(vault_req, cfg).action, "allow")
+                self.assertFalse(json.loads(receipt_path.read_text(encoding="utf-8"))["consumed"])
+            finally:
+                if prev_key_env is None:
+                    os.environ.pop("EPISTEMIC_VAULT_KEY_PATH", None)
+                else:
+                    os.environ["EPISTEMIC_VAULT_KEY_PATH"] = prev_key_env
 
     def test_layered_toml_json_and_pyproject_config_loading(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -575,27 +589,54 @@ class TestV020HoldoutVaultAndConfigLoading(unittest.TestCase):
 class TestV020TrialCounterHurdleAndReportChecks(unittest.TestCase):
     def test_compute_deflated_z_hurdle_exact_formula_and_monotonicity(self) -> None:
         norm = statistics.NormalDist()
-        gamma = 0.5772156649015329
 
         self.assertAlmostEqual(compute_deflated_z_hurdle(0, 0.05), norm.inv_cdf(0.95), places=12)
         self.assertAlmostEqual(compute_deflated_z_hurdle(1, 0.05), norm.inv_cdf(0.95), places=12)
 
         prev = compute_deflated_z_hurdle(1, 0.05)
-        for k in (2, 5, 10, 25, 100):
-            expected = (
-                (1.0 - gamma) * norm.inv_cdf(1.0 - 1.0 / k)
-                + gamma * norm.inv_cdf(1.0 - 1.0 / (k * math.e))
-                + norm.inv_cdf(0.95)
-            )
+        for k in (2, 5, 10, 25, 100, 1000):
+            expected = norm.inv_cdf((1.0 - 0.05) ** (1.0 / k))
             actual = compute_deflated_z_hurdle(k, 0.05)
             self.assertAlmostEqual(actual, expected, places=12)
+            # Exact FWER under independence: 1 - Phi(z)^K == alpha
+            fwer = 1.0 - math.pow(norm.cdf(actual), k)
+            self.assertAlmostEqual(fwer, 0.05, places=10)
             self.assertGreater(actual, prev)
             prev = actual
+
+        # Anchor benchmarks at alpha=0.05: z ~ 2.57 (K=10), 3.28 (K=100), 3.88 (K=1000)
+        self.assertAlmostEqual(compute_deflated_z_hurdle(10, 0.05), 2.5678, places=3)
+        self.assertAlmostEqual(compute_deflated_z_hurdle(100, 0.05), 3.2834, places=3)
+        self.assertAlmostEqual(compute_deflated_z_hurdle(1000, 0.05), 3.8842, places=3)
+
+        # Correlation adjustment rho in [0, 1] and explicit k_eff
+        self.assertAlmostEqual(
+            compute_deflated_z_hurdle(10, 0.05, rho=1.0),
+            norm.inv_cdf(0.95),
+            places=12,
+        )
+        k_eff_half = 1.0 + (10 - 1) * (1.0 - 0.5)
+        self.assertAlmostEqual(
+            compute_deflated_z_hurdle(10, 0.05, rho=0.5),
+            norm.inv_cdf(0.95 ** (1.0 / k_eff_half)),
+            places=12,
+        )
+        self.assertAlmostEqual(
+            compute_deflated_z_hurdle(10, 0.05, k_eff=4.0),
+            norm.inv_cdf(0.95 ** 0.25),
+            places=12,
+        )
 
         with self.assertRaises(ValueError):
             compute_deflated_z_hurdle(5, 0.0)
         with self.assertRaises(ValueError):
             compute_deflated_z_hurdle(5, 1.0)
+        with self.assertRaises(ValueError):
+            compute_deflated_z_hurdle(5, 0.05, rho=-0.1)
+        with self.assertRaises(ValueError):
+            compute_deflated_z_hurdle(5, 0.05, rho=1.1)
+        with self.assertRaises(ValueError):
+            compute_deflated_z_hurdle(5, 0.05, k_eff=0.5)
 
     def test_post_tool_use_after_tool_cli_record_trial_and_git_reset_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -686,7 +727,8 @@ class TestV020TrialCounterHurdleAndReportChecks(unittest.TestCase):
             self.assertEqual(read_trial_count(ledger_path), 5)
 
             hurdle_5 = compute_deflated_z_hurdle(5, 0.05)
-            self.assertGreater(hurdle_5, 2.8)
+            self.assertAlmostEqual(hurdle_5, statistics.NormalDist().inv_cdf(0.95 ** 0.2), places=12)
+            self.assertGreater(hurdle_5, 2.3)
 
             # Case A: Report omits K and z -> FAIL
             audit_missing = audit_report(
@@ -760,15 +802,21 @@ class TestV020TrialCounterHurdleAndReportChecks(unittest.TestCase):
                 "pass",
             )
 
-            # Case E: Report discloses K=5 with low z=1.40 AND explicit null/negative verdict -> PASS
-            report.write_text(
-                _base_report(
-                    "\n## Multiple Testing\n"
-                    "- Cumulative trials: K = 5\n"
-                    "- Observed z = 1.40; Null result: candidate did not clear the deflated hurdle; hypothesis rejected.\n"
-                ),
-                encoding="utf-8",
+            # Case E: Report discloses K=5 with low z=1.40 AND explicit primary null verdict -> PASS
+            null_report = (
+                "# Cache Prefetch Report\n\n"
+                "No: partitioned L2 cache prefetching did not clear the deflated hurdle on API p99 latency "
+                "(baseline 142.8 ms, error rate 0.0041); hypothesis rejected.\n\n"
+                "## Results\n\n"
+                "| Metric | Baseline | Candidate | Delta | 95% CI |\n"
+                "|---|---:|---:|---:|---|\n"
+                "| API p99 latency (ms) | 142.8 | 104.2 | -38.6 | [-41.2, -36.0] |\n"
+                "| Error rate | 0.0041 | 0.0041 | 0.0000 | [-0.0002, 0.0002] |\n\n"
+                "## Multiple Testing\n"
+                "- Cumulative trials: K = 5\n"
+                "- Observed z = 1.40\n"
             )
+            report.write_text(null_report, encoding="utf-8")
             audit_null = audit_report(
                 brief_path=brief,
                 report_path=report,
@@ -977,22 +1025,30 @@ class TestV020TrialCounterHurdleAndReportChecks(unittest.TestCase):
             self.assertFalse((wt_dir / ".agents/state/epistemic_trials.jsonl").exists())
 
             # Main-repo vault unlock receipt authorizes holdout reads inside linked worktree
-            write_vault_unlock_receipt(
-                main_repo / ".agents/state/vault_unlock.json",
-                reason="Final holdout evaluation",
-                single_use=True,
-            )
-            pre_dec = evaluate_payload(
-                {
-                    "hookEventName": "PreToolUse",
-                    "cwd": str(wt_dir),
-                    "toolCall": {
-                        "name": "read_file",
-                        "args": {"Path": str(wt_dir / "vault" / "holdout.csv")},
-                    },
-                }
-            )
-            self.assertEqual(pre_dec.action, "allow")
+            prev_key_env = os.environ.get("EPISTEMIC_VAULT_KEY_PATH")
+            os.environ["EPISTEMIC_VAULT_KEY_PATH"] = str(base / "wt_vault.key")
+            try:
+                write_vault_unlock_receipt(
+                    main_repo / ".agents/state/vault_unlock.json",
+                    reason="Final holdout evaluation",
+                    single_use=True,
+                )
+                pre_dec = evaluate_payload(
+                    {
+                        "hookEventName": "PreToolUse",
+                        "cwd": str(wt_dir),
+                        "toolCall": {
+                            "name": "read_file",
+                            "args": {"Path": str(wt_dir / "vault" / "holdout.csv")},
+                        },
+                    }
+                )
+                self.assertEqual(pre_dec.action, "allow")
+            finally:
+                if prev_key_env is None:
+                    os.environ.pop("EPISTEMIC_VAULT_KEY_PATH", None)
+                else:
+                    os.environ["EPISTEMIC_VAULT_KEY_PATH"] = prev_key_env
 
             # Empty query_tool_names emits an explicit config_warning, while empty vault_globs stays clean
             warn_repo = base / "warn_repo"

@@ -294,8 +294,24 @@ class ReportAudit:
         }
 
 
-_EULER_MASCHERONI: float = 0.5772156649015329
 _MAX_EVIDENCE_SCAN_BYTES: int = 2 * 1024 * 1024
+_MAX_BRIEF_HASH_BYTES: int = 2 * 1024 * 1024
+_MAX_DISCOVERED_BRIEFS: int = 64
+_BRIEF_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        "node_modules",
+        "build",
+        "dist",
+        ".agents",
+    }
+)
 
 
 def _lock_file(fd: int) -> None:
@@ -312,9 +328,86 @@ def _unlock_file(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _count_trials_from_bytes(raw: bytes) -> int:
-    max_index = 0
-    valid_rows = 0
+def compute_git_blob_sha(data: bytes) -> str:
+    """Compute the exact Git object-model blob SHA-1 digest without invoking a subprocess."""
+    header = f"blob {len(data)}\0".encode("ascii")
+    return hashlib.sha1(header + data).hexdigest()
+
+
+def compute_file_hashes(path: Path) -> tuple[str, str]:
+    """Return (sha256_hex, git_blob_sha1_hex) for a file on disk."""
+    data = path.read_bytes()
+    return hashlib.sha256(data).hexdigest(), compute_git_blob_sha(data)
+
+
+def discover_prereg_brief_hashes(
+    workspace_root: Path,
+    *,
+    explicit_brief: Path | None = None,
+    cmd: str = "",
+) -> tuple[dict[str, dict[str, str]], str]:
+    """Discover live preregistration brief files under workspace_root and hash their contents.
+
+    Returns (brief_hashes_by_rel_posix, primary_brief_rel_posix).
+    """
+    hashes: dict[str, dict[str, str]] = {}
+    try:
+        root_res = Path(os.path.realpath(str(workspace_root)))
+    except OSError:
+        return hashes, ""
+
+    def _hash_candidate(fpath: Path) -> str:
+        try:
+            f_res = Path(os.path.realpath(str(fpath)))
+            if not f_res.is_file() or f_res.stat().st_size > _MAX_BRIEF_HASH_BYTES:
+                return ""
+            sha256_hex, blob_hex = compute_file_hashes(f_res)
+        except OSError:
+            return ""
+        try:
+            rel = f_res.relative_to(root_res).as_posix()
+        except ValueError:
+            rel = f_res.name
+        hashes[rel] = {"sha256": sha256_hex, "git_blob": blob_hex}
+        return rel
+
+    explicit_rel = ""
+    if explicit_brief is not None:
+        exp_p = explicit_brief if explicit_brief.is_absolute() else (root_res / explicit_brief)
+        explicit_rel = _hash_candidate(exp_p)
+
+    if root_res.is_dir():
+        discovered = 0
+        for dirpath, dirnames, filenames in os.walk(root_res):
+            dirnames[:] = sorted(d for d in dirnames if d not in _BRIEF_SCAN_SKIP_DIRS)
+            cur_dir = Path(dirpath)
+            for fname in sorted(filenames):
+                if discovered >= _MAX_DISCOVERED_BRIEFS:
+                    break
+                if not _matches_any_glob(fname, _DEFAULT_REGISTRATION_PATTERNS):
+                    continue
+                if Path(fname).suffix.lower() in _SCRIPT_EXTENSIONS:
+                    continue
+                rel = _hash_candidate(cur_dir / fname)
+                if rel:
+                    discovered += 1
+            if discovered >= _MAX_DISCOVERED_BRIEFS:
+                break
+
+    if explicit_rel:
+        return hashes, explicit_rel
+    if len(hashes) == 1:
+        return hashes, next(iter(hashes))
+    if hashes and cmd:
+        for rel in sorted(hashes):
+            parent_dir = Path(rel).parent.as_posix()
+            if parent_dir and parent_dir != "." and parent_dir in cmd.replace("\\", "/"):
+                return hashes, rel
+    return hashes, sorted(hashes)[0] if hashes else ""
+
+
+def _parse_trial_rows_from_bytes(raw: bytes) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped:
@@ -323,13 +416,34 @@ def _count_trials_from_bytes(raw: bytes) -> int:
             obj = json.loads(stripped.decode("utf-8", errors="replace"))
         except ValueError:
             continue
-        if not isinstance(obj, dict):
-            continue
+        if isinstance(obj, dict):
+            rows.append(obj)
+    return rows
+
+
+def _count_trials_from_rows(rows: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
+    max_index = 0
+    valid_rows = 0
+    for obj in rows:
         valid_rows += 1
         t_idx = obj.get("trial_index")
         if isinstance(t_idx, int) and not isinstance(t_idx, bool) and t_idx > max_index:
             max_index = t_idx
     return max(max_index, valid_rows)
+
+
+def _count_trials_from_bytes(raw: bytes) -> int:
+    return _count_trials_from_rows(_parse_trial_rows_from_bytes(raw))
+
+
+def read_trial_records(ledger_path: Path) -> tuple[dict[str, Any], ...]:
+    """Read all valid JSONL trial rows from a trial ledger."""
+    if not ledger_path.is_file():
+        return ()
+    try:
+        return tuple(_parse_trial_rows_from_bytes(ledger_path.read_bytes()))
+    except OSError:
+        return ()
 
 
 def read_trial_count(ledger_path: Path) -> int:
@@ -342,6 +456,17 @@ def read_trial_count(ledger_path: Path) -> int:
         return 0
 
 
+def _infer_ledger_workspace_root(ledger_path: Path) -> Path | None:
+    parent = ledger_path.parent
+    if parent.name == "state" and parent.parent.name == ".agents":
+        cand = parent.parent.parent
+        return cand if cand.is_dir() else None
+    if parent.name == ".agents":
+        cand = parent.parent
+        return cand if cand.is_dir() else None
+    return None
+
+
 def append_trial_record(
     ledger_path: Path,
     *,
@@ -349,6 +474,9 @@ def append_trial_record(
     label: str = "",
     metric: str = "",
     status: str = "",
+    z_stat: float | None = None,
+    brief_path: Path | None = None,
+    workspace_root: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Atomically append one monotonic trial row to the JSONL ledger outside git reset scope."""
@@ -357,6 +485,21 @@ def append_trial_record(
     ts_utc = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     hash_input = cmd if cmd else f"manual:{label}:{metric}:{status}"
     cmd_sha256 = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+
+    effective_ws = workspace_root if workspace_root is not None else _infer_ledger_workspace_root(ledger_path)
+    brief_hashes: dict[str, dict[str, str]] | None = None
+    primary_brief_rel = ""
+    if effective_ws is not None or brief_path is not None:
+        scan_root = (
+            effective_ws
+            if effective_ws is not None
+            else (brief_path.parent if brief_path is not None else ledger_path.parent)
+        )
+        brief_hashes, primary_brief_rel = discover_prereg_brief_hashes(
+            scan_root,
+            explicit_brief=brief_path,
+            cmd=cmd,
+        )
 
     with ledger_path.open("a+b") as fh:
         _lock_file(fh.fileno())
@@ -375,6 +518,18 @@ def append_trial_record(
                 row["metric"] = metric
             if status:
                 row["status"] = status
+            if z_stat is not None and math.isfinite(z_stat):
+                row["z_stat"] = float(z_stat)
+            if brief_hashes is not None:
+                row["brief_snapshot_taken"] = True
+                row["brief_hashes"] = brief_hashes
+                if primary_brief_rel and primary_brief_rel in brief_hashes:
+                    row["brief_path"] = primary_brief_rel
+                    row["brief_sha256"] = brief_hashes[primary_brief_rel]["sha256"]
+                    row["brief_git_blob"] = brief_hashes[primary_brief_rel]["git_blob"]
+                else:
+                    row["brief_sha256"] = ""
+                    row["brief_git_blob"] = ""
             encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
             fh.seek(0, os.SEEK_END)
             fh.write(encoded)
@@ -385,21 +540,38 @@ def append_trial_record(
     return row
 
 
-def compute_deflated_z_hurdle(k_trials: int, alpha: float = 0.05) -> float:
-    """Compute the multiple-testing deflated normal z-hurdle for k_trials at level alpha."""
+def compute_deflated_z_hurdle(
+    k: int,
+    alpha: float = 0.05,
+    k_eff: float | None = None,
+    rho: float = 0.0,
+) -> float:
+    """Compute the exact one-sided Sidak normal z-hurdle for k trials at FWER alpha.
+
+    Under K independent standard normal trials, P(max_i Z_i > z) = 1 - Phi(z)^K = alpha,
+    so z = Phi^{-1}((1 - alpha) ** (1 / k_eff)). When k_eff is omitted, the correlation-adjusted
+    effective trial count is k_eff = 1 + (k - 1) * (1 - rho) for k > 1.
+    """
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if not (0.0 <= rho <= 1.0):
+        raise ValueError(f"rho must lie in [0, 1], got {rho!r}")
     import statistics
 
+    if k_eff is not None:
+        if not math.isfinite(k_eff) or k_eff < 1.0:
+            raise ValueError(f"k_eff must be a finite number >= 1.0, got {k_eff!r}")
+        eff_k = float(k_eff)
+    elif k <= 1:
+        eff_k = 1.0
+    else:
+        eff_k = 1.0 + (k - 1) * (1.0 - rho)
+
     norm = statistics.NormalDist()
-    z_alpha = norm.inv_cdf(1.0 - alpha)
-    if k_trials <= 1:
-        return z_alpha
-    e_max = (
-        (1.0 - _EULER_MASCHERONI) * norm.inv_cdf(1.0 - 1.0 / k_trials)
-        + _EULER_MASCHERONI * norm.inv_cdf(1.0 - 1.0 / (k_trials * math.e))
-    )
-    return e_max + z_alpha
+    if eff_k <= 1.0:
+        return norm.inv_cdf(1.0 - alpha)
+    sidak_p = (1.0 - alpha) ** (1.0 / eff_k)
+    return norm.inv_cdf(sidak_p)
 
 
 def parse_markdown_sections(text: str) -> tuple[MarkdownSection, ...]:
@@ -895,6 +1067,13 @@ def _matches_any_glob(name: str, patterns: tuple[str, ...]) -> bool:
     return any(glob_to_regex(pat.lower()).match(low) is not None for pat in patterns)
 
 
+def _git_blob_sha_at_commit(repo_root: Path, commit_sha: str, rel_path: str) -> str:
+    rc, out, _ = _run_git(repo_root, ["rev-parse", f"{commit_sha}:{rel_path}"])
+    if rc != 0:
+        return ""
+    return out.strip()
+
+
 def _check_git_preregistration_order(
     repo_root: Path,
     brief_path: Path,
@@ -902,6 +1081,7 @@ def _check_git_preregistration_order(
     logs_dir: Path,
     manifest: dict[str, Any],
     manifest_path: Path | None = None,
+    ledger_rows: tuple[dict[str, Any], ...] = (),
 ) -> CheckResult:
     rc_git, _, _ = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
     if rc_git != 0:
@@ -1031,22 +1211,22 @@ def _check_git_preregistration_order(
     review_evidence: list[str] = []
     pass_evidence: list[str] = []
 
-    for r_rel, r_first_sha, r_first_ts, r_latest_sha, r_latest_ts in reg_commits:
+    for r_rel, r_first_sha, _r_first_ts, r_latest_sha, _r_latest_ts in reg_commits:
         rc_st, st_out, _ = _run_git(root_res, ["status", "--porcelain", "--", r_rel])
         if rc_st == 0 and st_out.strip():
             fail_evidence.append(
                 f"Dirty registration working-tree change on {r_rel} while output artifacts exist"
             )
-        for o_rel, o_sha, o_ts in out_commits:
+        for o_rel, o_sha, _o_ts in out_commits:
             if r_first_sha == o_sha:
                 if r_latest_sha == o_sha:
                     review_evidence.append(
                         f"Same-commit introduction: {r_rel} and {o_rel} both first committed in {r_first_sha[:10]}"
                     )
-                elif _git_is_ancestor(root_res, o_sha, r_latest_sha) or o_ts < r_latest_ts:
+                elif _git_is_ancestor(root_res, o_sha, r_latest_sha):
                     fail_evidence.append(
-                        f"Post-hoc registration edit: {r_rel} introduced with {o_rel} in {o_sha[:10]} "
-                        f"and modified later in {r_latest_sha[:10]} @ {r_latest_ts}"
+                        f"Post-hoc registration edit (Git DAG): {r_rel} introduced with {o_rel} in {o_sha[:10]} "
+                        f"and modified later in {r_latest_sha[:10]}"
                     )
                 else:
                     review_evidence.append(
@@ -1055,47 +1235,123 @@ def _check_git_preregistration_order(
                     )
             elif _git_is_ancestor(root_res, o_sha, r_first_sha):
                 fail_evidence.append(
-                    f"Post-hoc registration: {o_rel} ({o_sha[:10]} @ {o_ts}) predates "
-                    f"{r_rel} ({r_first_sha[:10]} @ {r_first_ts})"
+                    f"Post-hoc registration (Git DAG): {o_rel} ({o_sha[:10]}) is an ancestor of "
+                    f"{r_rel} ({r_first_sha[:10]})"
                 )
             elif _git_is_ancestor(root_res, r_first_sha, o_sha):
-                # Registration was introduced before output; verify it was not rewritten post-hoc.
+                # Registration was introduced before output; verify via Git DAG it was not rewritten post-hoc.
                 if r_latest_sha == r_first_sha or (
                     r_latest_sha != o_sha and _git_is_ancestor(root_res, r_latest_sha, o_sha)
                 ):
                     pass_evidence.append(
-                        f"{r_rel} ({r_latest_sha[:10]} @ {r_latest_ts}) -> {o_rel} ({o_sha[:10]} @ {o_ts})"
+                        f"DAG {r_rel} ({r_latest_sha[:10]}) -> {o_rel} ({o_sha[:10]})"
                     )
                 elif r_latest_sha == o_sha:
                     fail_evidence.append(
                         f"Prior registration rewritten in results commit: {r_rel} modified in "
                         f"{r_latest_sha[:10]} alongside {o_rel}"
                     )
-                elif _git_is_ancestor(root_res, o_sha, r_latest_sha) or o_ts < r_latest_ts:
+                elif _git_is_ancestor(root_res, o_sha, r_latest_sha):
                     fail_evidence.append(
-                        f"Post-hoc registration edit: {r_rel} modified in "
-                        f"{r_latest_sha[:10]} @ {r_latest_ts} after {o_rel} ({o_sha[:10]} @ {o_ts})"
+                        f"Post-hoc registration edit (Git DAG): {r_rel} modified in "
+                        f"{r_latest_sha[:10]} after {o_rel} ({o_sha[:10]})"
                     )
                 else:
                     review_evidence.append(
                         f"Non-linear commit ancestry between {r_rel} edit ({r_latest_sha[:10]}) "
                         f"and {o_rel} ({o_sha[:10]})"
                     )
-            elif o_ts < r_first_ts:
-                fail_evidence.append(
-                    f"Timestamp order violation: {o_rel} ({o_sha[:10]} @ {o_ts}) < "
-                    f"{r_rel} ({r_first_sha[:10]} @ {r_first_ts})"
-                )
             else:
                 review_evidence.append(
                     f"Non-linear commit ancestry between {r_rel} ({r_first_sha[:10]}) and {o_rel} ({o_sha[:10]})"
                 )
 
+    # Verify execution-time preregistration brief hashes recorded in the trial ledger (defeats %ct/history forging).
+    stamped_rows = [
+        row
+        for row in ledger_rows
+        if row.get("brief_snapshot_taken") is True
+        or "brief_hashes" in row
+        or "brief_sha256" in row
+        or "brief_git_blob" in row
+    ]
+    if stamped_rows and brief_res.is_file():
+        try:
+            audited_rel = brief_res.relative_to(root_res).as_posix()
+        except ValueError:
+            audited_rel = brief_res.name
+        try:
+            live_sha256, live_git_blob = compute_file_hashes(brief_res)
+        except OSError:
+            live_sha256, live_git_blob = "", ""
+
+        # Confirm committed Git blob of the brief matches the live on-disk blob as well.
+        for r_rel, _, _, r_latest_sha, _ in reg_commits:
+            if r_rel == audited_rel and live_git_blob:
+                committed_blob = _git_blob_sha_at_commit(root_res, r_latest_sha, r_rel)
+                if committed_blob and committed_blob != live_git_blob:
+                    fail_evidence.append(
+                        f"Committed Git blob mismatch for {r_rel}: commit {r_latest_sha[:10]} has "
+                        f"{committed_blob[:12]}, disk has {live_git_blob[:12]}"
+                    )
+
+        matched_stamped = 0
+        for row in stamped_rows:
+            t_idx = row.get("trial_index", "?")
+            rec_map = row.get("brief_hashes")
+            if isinstance(rec_map, dict):
+                if not rec_map:
+                    fail_evidence.append(
+                        f"Execution-time prereg violation: trial #{t_idx} ran before any preregistration "
+                        f"brief existed on disk (audited brief: {audited_rel})"
+                    )
+                    continue
+                if audited_rel in rec_map and isinstance(rec_map[audited_rel], dict):
+                    entry = rec_map[audited_rel]
+                    rec_sha = str(entry.get("sha256") or "")
+                    rec_blob = str(entry.get("git_blob") or "")
+                    if (rec_sha and live_sha256 and rec_sha != live_sha256) or (
+                        rec_blob and live_git_blob and rec_blob != live_git_blob
+                    ):
+                        fail_evidence.append(
+                            f"Execution-time brief hash mismatch at trial #{t_idx} for {audited_rel}: "
+                            f"recorded sha256={rec_sha[:12]} blob={rec_blob[:12]}, "
+                            f"audited sha256={live_sha256[:12]} blob={live_git_blob[:12]}"
+                        )
+                    else:
+                        matched_stamped += 1
+                    continue
+            rec_path = str(row.get("brief_path") or "")
+            rec_top_sha = str(row.get("brief_sha256") or "")
+            rec_top_blob = str(row.get("brief_git_blob") or "")
+            if (not rec_path or rec_path == audited_rel) and (rec_top_sha or rec_top_blob):
+                if (rec_top_sha and live_sha256 and rec_top_sha != live_sha256) or (
+                    rec_top_blob and live_git_blob and rec_top_blob != live_git_blob
+                ):
+                    fail_evidence.append(
+                        f"Execution-time brief hash mismatch at trial #{t_idx} for {audited_rel}: "
+                        f"recorded sha256={rec_top_sha[:12]} blob={rec_top_blob[:12]}, "
+                        f"audited sha256={live_sha256[:12]} blob={live_git_blob[:12]}"
+                    )
+                else:
+                    matched_stamped += 1
+
+        if matched_stamped == 0 and not fail_evidence:
+            fail_evidence.append(
+                f"Execution-time prereg violation: audited brief '{audited_rel}' was absent from "
+                f"all {len(stamped_rows)} stamped trial ledger snapshot(s)"
+            )
+        elif matched_stamped > 0 and not fail_evidence:
+            pass_evidence.append(
+                f"Execution-time brief hash matched across {matched_stamped} trial(s) "
+                f"(sha256={live_sha256[:12]}, git_blob={live_git_blob[:12]})"
+            )
+
     if fail_evidence:
         return CheckResult(
             name="git_preregistration_order",
             status="fail",
-            summary="Output artifact(s) predate registration/hypothesis commit or edit in Git history.",
+            summary="Preregistration DAG order or execution-time brief hash verification failed.",
             evidence=tuple(fail_evidence[:10]),
         )
     if review_evidence:
@@ -2406,17 +2662,38 @@ _HURDLE_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _NULL_OR_NEGATIVE_VERDICT_RE = re.compile(
-    r"(?:\b(?:null\s+(?:result|verdict|finding|outcome|effect)|"
-    r"negative\s+(?:result|verdict|finding|outcome)|"
-    r"verdict\s*[:=-]\s*(?:no|null|negative|fail|failed|reject|rejected|falsified|inconclusive|not\s+supported)|"
-    r"hypothesis\s+(?:was\s+)?(?:rejected|falsified|not\s+supported|refuted)|"
-    r"(?:did\s+not|does\s+not|failed\s+to|fails\s+to)\s+(?:clear|exceed|reach|meet|pass|survive)\b|"
-    r"no\s+(?:statistically\s+)?significant\s+(?:improvement|gain|lift|effect|difference|reduction)|"
-    r"not\s+statistically\s+significant|"
-    r"insufficient\s+evidence\s+to\s+(?:reject\s+the\s+null|claim|adopt|promote)|"
-    r"do\s+not\s+(?:adopt|promote|ship|deploy))\b|"
+    r"(?:\b(?:(?<!not a )(?<!no )null (?:result|verdict|finding|outcome|effect)|"
+    r"negative (?:result|verdict|finding|outcome)|"
+    r"verdict\s*[:=-]\s*(?:no|null|negative|fail|failed|reject|rejected|falsified|inconclusive|not supported)|"
+    r"(?<!null )hypothesis (?:was )?(?:rejected|falsified|not supported|refuted)|"
+    r"(?:did not|does not|failed to|fails to) (?:clear|exceed|reach|meet|pass|survive)\b|"
+    r"no (?:statistically )?significant (?:improvement|gain|lift|effect|difference|reduction)|"
+    r"not statistically significant|"
+    r"insufficient evidence to (?:reject the null|claim|adopt|promote)|"
+    r"do not (?:adopt|promote|ship|deploy))\b|"
     r"(?:^|\n)[ \t]*(?:no|null|negative)[ \t]*[:,])",
     re.IGNORECASE,
+)
+_AFFIRMATIVE_PRIMARY_VERDICT_RE = re.compile(
+    r"(?:(?:^|\n)[ \t]*yes[ \t]*[:,]|"
+    r"\bverdict\s*[:=-]\s*(?:yes|pass|passed|positive|confirmed|supported|adopt|adopted|promote|promoted|ship|deploy)\b)",
+    re.IGNORECASE,
+)
+_PRIMARY_CONCLUSION_HEADING_RE = re.compile(
+    r"^\s*(?:(?:final|overall|primary)\s+)?(?:verdict|conclusion|conclusions|decision|"
+    r"recommendation|recommendations|outcome|executive\s+summary|tl;?dr)\b",
+    re.IGNORECASE,
+)
+_OPENING_ANSWER_HEADING_RE = re.compile(
+    r"\b(?:answer|summary|executive\s+summary|tl;?dr|verdict|conclusion|key\s+finding|result)\b",
+    re.IGNORECASE,
+)
+_LEDGER_METRIC_Z_RE = re.compile(
+    r"(?<![A-Za-z0-9_])z(?:[-_]?(?:stat|score))?\s*[:=]\s*([+-]?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+_NEGATIVE_TRIAL_STATUSES: frozenset[str] = frozenset(
+    {"discard", "discarded", "fail", "failed", "reject", "rejected", "null"}
 )
 _RAW_EXTERNAL_URL_RE = re.compile(r"\b(?:https?|ftp)://[^\s<>\"'`\)\]]+", re.IGNORECASE)
 _DOI_URI_RE = re.compile(r"\bdoi:\s*10\.\d{4,9}/[^\s<>\"'`\)\]]+", re.IGNORECASE)
@@ -2551,11 +2828,85 @@ def _extract_reported_z_stats(
     return stats
 
 
+def _normalize_verdict_spaces(text: str) -> str:
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _has_primary_null_verdict(sections: tuple[MarkdownSection, ...]) -> bool:
+    """Scope null-verdict waivers strictly to the primary opening verdict or conclusion section."""
+    opening_parts: list[str] = []
+    for sec in sections:
+        if sec.level <= 1:
+            body = strip_fenced_code_blocks(sec.body).strip()
+            if body:
+                opening_parts.append(body)
+        else:
+            if not opening_parts and _OPENING_ANSWER_HEADING_RE.search(sec.heading):
+                body = strip_fenced_code_blocks(sec.body).strip()
+                if body:
+                    opening_parts.append(body)
+            break
+
+    opening_norm = _normalize_verdict_spaces("\n".join(opening_parts))
+    if opening_norm:
+        if _AFFIRMATIVE_PRIMARY_VERDICT_RE.search(opening_norm) is not None:
+            return False
+        if _NULL_OR_NEGATIVE_VERDICT_RE.search(opening_norm) is not None:
+            return True
+
+    for sec in sections:
+        if sec.heading and _PRIMARY_CONCLUSION_HEADING_RE.search(sec.heading):
+            body_norm = _normalize_verdict_spaces(strip_fenced_code_blocks(sec.body))
+            if not body_norm:
+                continue
+            if _AFFIRMATIVE_PRIMARY_VERDICT_RE.search(body_norm) is not None:
+                return False
+            if _NULL_OR_NEGATIVE_VERDICT_RE.search(body_norm) is not None:
+                return True
+    return False
+
+
+def _extract_ledger_z_stats(ledger_rows: tuple[dict[str, Any], ...]) -> list[float]:
+    values: list[float] = []
+    for row in ledger_rows:
+        for key in ("z_stat", "z_score", "z", "observed_z", "test_statistic"):
+            raw = row.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+                val = float(raw)
+                if math.isfinite(val):
+                    values.append(val)
+            elif isinstance(raw, str) and raw.strip():
+                try:
+                    val = float(raw.strip())
+                    if math.isfinite(val):
+                        values.append(val)
+                except ValueError:
+                    continue
+        metric_val = row.get("metric")
+        if isinstance(metric_val, str) and metric_val:
+            for m in _LEDGER_METRIC_Z_RE.finditer(metric_val):
+                try:
+                    val = float(m.group(1))
+                    if math.isfinite(val):
+                        values.append(val)
+                except ValueError:
+                    continue
+        elif isinstance(metric_val, dict):
+            for key in ("z_stat", "z_score", "z", "observed_z", "test_statistic"):
+                raw = metric_val.get(key)
+                if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                    values.append(float(raw))
+    return values
+
+
 def _check_deflated_trial_hurdle(
     report_text: str,
+    sections: tuple[MarkdownSection, ...],
     tables: tuple[MarkdownTable, ...],
     cr_cfg: ReportConfig,
     ledger_trial_count: int,
+    ledger_rows: tuple[dict[str, Any], ...] = (),
 ) -> CheckResult:
     cleaned_report = strip_fenced_code_blocks(report_text)
     disclosed_counts = _extract_disclosed_trial_counts(cleaned_report, tables)
@@ -2579,8 +2930,15 @@ def _check_deflated_trial_hurdle(
     k_disclosed_ok = max_disclosed >= resolved_k
     z_values = _extract_reported_z_stats(cleaned_report, tables)
     best_z = max(z_values) if z_values else None
-    has_null_verdict = _NULL_OR_NEGATIVE_VERDICT_RE.search(cleaned_report) is not None
+    has_null_verdict = _has_primary_null_verdict(sections)
     clears_hurdle = best_z is not None and best_z + 1e-9 >= hurdle
+
+    ledger_z_values = _extract_ledger_z_stats(ledger_rows)
+    ledger_max_z = max(ledger_z_values) if ledger_z_values else None
+    all_ledger_discarded = bool(ledger_rows) and all(
+        isinstance(r.get("status"), str) and r["status"].strip().lower() in _NEGATIVE_TRIAL_STATUSES
+        for r in ledger_rows
+    )
 
     failures: list[str] = []
     if not disclosed_counts:
@@ -2591,23 +2949,36 @@ def _check_deflated_trial_hurdle(
             f"(config={cr_cfg.trial_count}, ledger={ledger_trial_count})."
         )
 
-    if not clears_hurdle and not has_null_verdict:
-        if best_z is None:
+    if ledger_max_z is not None and best_z is not None and best_z > ledger_max_z + 1e-6:
+        failures.append(
+            f"Reported test statistic z={best_z:.4f} exceeds maximum trial-ledger recorded "
+            f"z={ledger_max_z:.4f} (unsupported by ledger outcomes)."
+        )
+
+    if not has_null_verdict:
+        if all_ledger_discarded:
             failures.append(
-                f"No reported test statistic z found to compare against deflated hurdle "
-                f"{hurdle:.4f} (K={resolved_k}, alpha={cr_cfg.hurdle_alpha}), and no explicit "
-                "null/negative verdict declared."
+                f"All {len(ledger_rows)} recorded trial ledger outcome(s) have discarded/failed "
+                "status; report cannot claim a positive verdict unsupported by ledger outcomes."
             )
-        else:
-            failures.append(
-                f"Reported test statistic z={best_z:.4f} < deflated hurdle {hurdle:.4f} "
-                f"(K={resolved_k}, alpha={cr_cfg.hurdle_alpha}) without explicit null/negative verdict."
-            )
+        if not clears_hurdle:
+            if best_z is None:
+                failures.append(
+                    f"No reported test statistic z found to compare against deflated hurdle "
+                    f"{hurdle:.4f} (K={resolved_k}, alpha={cr_cfg.hurdle_alpha}), and no explicit "
+                    "primary null/negative verdict declared."
+                )
+            else:
+                failures.append(
+                    f"Reported test statistic z={best_z:.4f} < deflated hurdle {hurdle:.4f} "
+                    f"(K={resolved_k}, alpha={cr_cfg.hurdle_alpha}) without explicit primary null/negative verdict."
+                )
 
     meta_ev = (
         f"K={resolved_k} (config={cr_cfg.trial_count}, ledger={ledger_trial_count}, disclosed_max={max_disclosed})",
         f"deflated_z_hurdle={hurdle:.4f} (alpha={cr_cfg.hurdle_alpha})",
         f"reported_z={best_z:.4f}" if best_z is not None else "reported_z=(none)",
+        f"ledger_max_z={ledger_max_z:.4f}" if ledger_max_z is not None else "ledger_max_z=(unrecorded)",
         f"explicit_null_verdict={has_null_verdict}",
     )
 
@@ -2626,7 +2997,7 @@ def _check_deflated_trial_hurdle(
         )
     else:
         summary = (
-            f"Explicit null/negative verdict recorded with cumulative K={resolved_k} disclosed "
+            f"Explicit primary null/negative verdict recorded with cumulative K={resolved_k} disclosed "
             f"(deflated hurdle={hurdle:.4f})."
         )
     return CheckResult(
@@ -3074,6 +3445,15 @@ def audit_report(
         cr_cfg,
     )
 
+    ledger_cfg_path = Path(effective_config.trial_ledger_path)
+    ledger_path = (
+        ledger_cfg_path
+        if ledger_cfg_path.is_absolute()
+        else (resolved_root / ledger_cfg_path)
+    )
+    ledger_rows = read_trial_records(ledger_path)
+    ledger_trial_count = _count_trials_from_rows(ledger_rows)
+
     checks_list: list[CheckResult] = [
         _check_answer_first(brief_text, report_text, sections, manifest),
         _check_evidence_grades(report_text, tables, manifest),
@@ -3085,6 +3465,7 @@ def audit_report(
             resolved_logs,
             manifest,
             manifest_path=manifest_path,
+            ledger_rows=ledger_rows,
         ),
         _check_paired_deltas_and_intervals(
             tables,
@@ -3125,20 +3506,15 @@ def audit_report(
         ),
     ]
 
-    if cr_cfg.require_deflated_hurdle or cr_cfg.trial_count > 0:
-        ledger_cfg_path = Path(effective_config.trial_ledger_path)
-        ledger_path = (
-            ledger_cfg_path
-            if ledger_cfg_path.is_absolute()
-            else (resolved_root / ledger_cfg_path)
-        )
-        ledger_trial_count = read_trial_count(ledger_path)
+    if cr_cfg.require_deflated_hurdle or cr_cfg.trial_count > 0 or ledger_trial_count > 0:
         checks_list.append(
             _check_deflated_trial_hurdle(
                 report_text,
+                sections,
                 tables,
                 cr_cfg,
                 ledger_trial_count,
+                ledger_rows=ledger_rows,
             )
         )
 

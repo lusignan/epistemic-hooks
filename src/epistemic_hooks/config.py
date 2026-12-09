@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import functools
+import glob
 import json
 import os
 import posixpath
@@ -385,18 +386,21 @@ def canonicalize_posix_path(path_str: str) -> str:
 def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
     """Normalize a file path to canonical POSIX style relative to cwd when possible.
 
+    Resolves symlinks via os.path.realpath on both cwd and candidate path so symlinks
+    pointing into workspace directories normalize cleanly.
     Returns (normalized_path, is_relative_to_cwd).
     """
     raw = path_str.strip()
     if not raw:
         return "", False
 
-    p = Path(raw)
     if cwd:
         try:
-            base = Path(cwd).resolve()
-            candidate = p.resolve() if p.is_absolute() else (base / p).resolve()
-            rel = candidate.relative_to(base)
+            base_real = Path(os.path.realpath(cwd))
+            expanded = os.path.expanduser(raw)
+            cand_raw = expanded if os.path.isabs(expanded) else os.path.join(str(base_real), expanded)
+            cand_real = Path(os.path.realpath(cand_raw))
+            rel = cand_real.relative_to(base_real)
             return canonicalize_posix_path(rel.as_posix()), True
         except (OSError, ValueError):
             pass
@@ -404,6 +408,486 @@ def normalize_rel_path(path_str: str, cwd: str = "") -> tuple[str, bool]:
     norm = canonicalize_posix_path(raw)
     is_abs = norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":")
     return norm, not is_abs
+
+
+_GLOB_META_CHARS = frozenset("*?[")
+_VAULT_WALK_SKIP_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        "node_modules",
+    }
+)
+_MAX_VAULT_WALK_ENTRIES: int = 2000
+
+
+def _glob_static_ancestor_prefixes(globs: Sequence[str]) -> tuple[frozenset[str], bool]:
+    """Return (proper_non_root_dir_prefixes, has_unanchored_wildcard_glob) derived from globs."""
+    prefixes: set[str] = set()
+    has_unanchored = False
+    for raw_glob in globs:
+        g_norm = raw_glob.replace("\\", "/").strip()
+        while g_norm.startswith("./"):
+            g_norm = g_norm[2:]
+        if not g_norm:
+            continue
+        is_abs = g_norm.startswith("/")
+        parts = [p for p in g_norm.split("/") if p]
+        static_parts: list[str] = []
+        for seg in parts:
+            if any(ch in _GLOB_META_CHARS for ch in seg):
+                break
+            static_parts.append(seg)
+        if not static_parts:
+            has_unanchored = True
+            continue
+        has_meta = len(static_parts) < len(parts)
+        max_depth = len(static_parts) if has_meta else max(len(static_parts) - 1, 0)
+        for depth in range(1, max_depth + 1):
+            joined = "/".join(static_parts[:depth])
+            if is_abs:
+                joined = "/" + joined
+            canon = canonicalize_posix_path(joined)
+            if canon and canon not in (".", "/"):
+                prefixes.add(canon)
+    return frozenset(prefixes), has_unanchored
+
+
+def _dir_has_disk_vault_match(
+    search_dir_real: str,
+    ws_real: str,
+    globs: Sequence[str],
+    *,
+    max_entries: int = _MAX_VAULT_WALK_ENTRIES,
+) -> bool:
+    """Bounded walk checking whether search_dir_real contains any path matching globs."""
+    if not search_dir_real or not os.path.isdir(search_dir_real) or not globs:
+        return False
+    visited = 0
+    try:
+        for dirpath, dirnames, filenames in os.walk(search_dir_real):
+            dirnames[:] = sorted(d for d in dirnames if d not in _VAULT_WALK_SKIP_DIRS)
+            for dname in dirnames:
+                visited += 1
+                if visited > max_entries:
+                    return False
+                full_d = os.path.join(dirpath, dname)
+                if matches_path_globs(full_d, globs, cwd=ws_real, match_dir_prefix=True):
+                    return True
+            for fname in sorted(filenames):
+                visited += 1
+                if visited > max_entries:
+                    return False
+                full_f = os.path.join(dirpath, fname)
+                if matches_path_globs(full_f, globs, cwd=ws_real, match_dir_prefix=True):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def collect_existing_vault_entries(
+    globs: Sequence[str],
+    workspace_cwd: str,
+    *,
+    max_entries: int = _MAX_VAULT_WALK_ENTRIES,
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    """Return (vault_files, vault_dirs, truncated) as workspace-relative POSIX paths."""
+    if not workspace_cwd or not globs:
+        return (), (), False
+    try:
+        ws_real = os.path.realpath(workspace_cwd)
+    except OSError:
+        return (), (), False
+    if not os.path.isdir(ws_real):
+        return (), (), False
+
+    files: list[str] = []
+    seen_files: set[str] = set()
+    dirs: list[str] = []
+    seen_dirs: set[str] = set()
+    visited = 0
+    truncated = False
+
+    def _add_file(rel_posix: str) -> None:
+        canon = canonicalize_posix_path(rel_posix)
+        if canon and canon not in (".", "/") and canon not in seen_files:
+            seen_files.add(canon)
+            files.append(canon)
+
+    def _add_dir(rel_posix: str) -> None:
+        canon = canonicalize_posix_path(rel_posix)
+        if canon and canon not in (".", "/") and canon not in seen_dirs:
+            seen_dirs.add(canon)
+            dirs.append(canon)
+
+    def _walk_subdir(start_abs: str, start_rel: str, glob_tuple: tuple[str, ...]) -> None:
+        nonlocal visited, truncated
+        if truncated or not os.path.isdir(start_abs):
+            return
+        try:
+            for dirpath, dirnames, filenames in os.walk(start_abs):
+                dirnames[:] = sorted(d for d in dirnames if d not in _VAULT_WALK_SKIP_DIRS)
+                if dirpath == start_abs:
+                    sub_rel = start_rel
+                else:
+                    tail = os.path.relpath(dirpath, start_abs).replace("\\", "/")
+                    sub_rel = f"{start_rel}/{tail}" if start_rel else tail
+
+                for dname in dirnames:
+                    visited += 1
+                    if visited > max_entries:
+                        truncated = True
+                        return
+                    full_d = os.path.join(dirpath, dname)
+                    rel_d = f"{sub_rel}/{dname}" if sub_rel else dname
+                    if matches_path_globs(
+                        full_d, glob_tuple, cwd=ws_real, match_dir_prefix=True
+                    ) or matches_path_globs(
+                        rel_d, glob_tuple, cwd=ws_real, match_dir_prefix=True
+                    ):
+                        _add_dir(rel_d)
+
+                for fname in sorted(filenames):
+                    visited += 1
+                    if visited > max_entries:
+                        truncated = True
+                        return
+                    full_f = os.path.join(dirpath, fname)
+                    rel_f = f"{sub_rel}/{fname}" if sub_rel else fname
+                    if matches_path_globs(
+                        full_f, glob_tuple, cwd=ws_real, match_dir_prefix=False
+                    ) or matches_path_globs(
+                        rel_f, glob_tuple, cwd=ws_real, match_dir_prefix=False
+                    ):
+                        _add_file(rel_f)
+        except OSError:
+            return
+
+    for raw_glob in globs:
+        if truncated:
+            break
+        g_norm = raw_glob.replace("\\", "/").strip()
+        while g_norm.startswith("./"):
+            g_norm = g_norm[2:]
+        if not g_norm:
+            continue
+        is_abs = g_norm.startswith("/")
+        parts = [p for p in g_norm.split("/") if p]
+        static_parts: list[str] = []
+        for seg in parts:
+            if any(ch in _GLOB_META_CHARS for ch in seg):
+                break
+            static_parts.append(seg)
+        has_meta = len(static_parts) < len(parts)
+
+        if static_parts:
+            static_rel = ("/" if is_abs else "") + "/".join(static_parts)
+            static_abs = (
+                os.path.join(os.sep, *static_parts)
+                if is_abs
+                else os.path.join(ws_real, *static_parts)
+            )
+            try:
+                exists = os.path.exists(static_abs) or os.path.islink(static_abs)
+            except OSError:
+                exists = False
+            if not exists:
+                continue
+            if os.path.isdir(static_abs):
+                if matches_path_globs(static_abs, (raw_glob,), cwd=ws_real, match_dir_prefix=True):
+                    _add_dir(static_rel)
+                if has_meta or matches_path_globs(
+                    static_abs, (raw_glob,), cwd=ws_real, match_dir_prefix=True
+                ):
+                    _walk_subdir(static_abs, static_rel if not is_abs else "", (raw_glob,))
+            else:
+                if matches_path_globs(static_abs, (raw_glob,), cwd=ws_real, match_dir_prefix=False):
+                    _add_file(static_rel)
+        elif parts and parts[0] != "**":
+            first_pat = os.path.join(os.sep, parts[0]) if is_abs else os.path.join(ws_real, parts[0])
+            count = 0
+            try:
+                for hit in sorted(glob.iglob(first_pat, recursive=False)):
+                    count += 1
+                    if count > 128 or truncated:
+                        break
+                    try:
+                        rel_hit = os.path.relpath(hit, ws_real).replace("\\", "/")
+                        if rel_hit.startswith("../"):
+                            rel_hit = hit.replace("\\", "/")
+                    except ValueError:
+                        rel_hit = hit.replace("\\", "/")
+                    if os.path.isdir(hit):
+                        if matches_path_globs(hit, (raw_glob,), cwd=ws_real, match_dir_prefix=True):
+                            _add_dir(rel_hit)
+                        _walk_subdir(hit, rel_hit, (raw_glob,))
+                    elif matches_path_globs(hit, (raw_glob,), cwd=ws_real, match_dir_prefix=False):
+                        _add_file(rel_hit)
+            except OSError:
+                continue
+        else:
+            _walk_subdir(ws_real, "", (raw_glob,))
+
+    return tuple(files), tuple(dirs), truncated
+
+
+def _workspace_has_existing_vault_paths(globs: Sequence[str], ws_real: str) -> bool:
+    """Return True if at least one existing path or directory under ws_real matches globs."""
+    if not ws_real or not os.path.isdir(ws_real) or not globs:
+        return False
+    for raw_glob in globs:
+        g_norm = raw_glob.replace("\\", "/").strip()
+        while g_norm.startswith("./"):
+            g_norm = g_norm[2:]
+        if not g_norm:
+            continue
+        is_abs = g_norm.startswith("/")
+        parts = [p for p in g_norm.split("/") if p]
+        static_parts: list[str] = []
+        for seg in parts:
+            if any(ch in _GLOB_META_CHARS for ch in seg):
+                break
+            static_parts.append(seg)
+        has_meta = len(static_parts) < len(parts)
+        if static_parts:
+            static_abs = (
+                os.path.join(os.sep, *static_parts)
+                if is_abs
+                else os.path.join(ws_real, *static_parts)
+            )
+            try:
+                exists = os.path.exists(static_abs) or os.path.islink(static_abs)
+            except OSError:
+                exists = False
+            if not exists:
+                continue
+            if matches_path_globs(static_abs, (raw_glob,), cwd=ws_real, match_dir_prefix=True):
+                return True
+            if has_meta and os.path.isdir(static_abs):
+                try:
+                    static_real = os.path.realpath(static_abs)
+                except OSError:
+                    continue
+                if _dir_has_disk_vault_match(static_real, ws_real, (raw_glob,)):
+                    return True
+        elif parts and parts[0] != "**":
+            first_pat = os.path.join(os.sep, parts[0]) if is_abs else os.path.join(ws_real, parts[0])
+            count = 0
+            try:
+                for hit in glob.iglob(first_pat, recursive=False):
+                    count += 1
+                    if count > 128:
+                        break
+                    if matches_path_globs(hit, (raw_glob,), cwd=ws_real, match_dir_prefix=True):
+                        return True
+                    if os.path.isdir(hit) and _dir_has_disk_vault_match(
+                        os.path.realpath(hit), ws_real, (raw_glob,)
+                    ):
+                        return True
+            except OSError:
+                continue
+        else:
+            if _dir_has_disk_vault_match(ws_real, ws_real, (raw_glob,)):
+                return True
+    return False
+
+
+def directory_contains_vault_target(
+    dir_target: str,
+    globs: Sequence[str],
+    *,
+    workspace_cwd: str = "",
+    effective_cwd: str = "",
+    include_workspace_root: bool = False,
+) -> str | None:
+    """Return canonical target path if dir_target is a directory containing locked vault targets.
+
+    By default matches proper non-root ancestor directories (e.g. 'data' for 'data/holdout/**').
+    When include_workspace_root is True, also matches workspace root '.' if the workspace
+    contains locked vault paths.
+    """
+    cleaned = dir_target.strip()
+    if not cleaned or not globs:
+        return None
+
+    base_cwd = effective_cwd or workspace_cwd
+    expanded_user = os.path.expanduser(cleaned)
+    if base_cwd and not os.path.isabs(expanded_user):
+        cand_abs_lex = os.path.normpath(os.path.join(base_cwd, expanded_user))
+    else:
+        cand_abs_lex = os.path.normpath(expanded_user)
+
+    # An existing non-directory regular file cannot act as a containing ancestor directory.
+    try:
+        if os.path.exists(cand_abs_lex) and not os.path.isdir(cand_abs_lex):
+            return None
+    except OSError:
+        pass
+
+    try:
+        cand_real = os.path.realpath(cand_abs_lex)
+    except OSError:
+        cand_real = cand_abs_lex
+
+    # Never treat filesystem root as a proper workspace ancestor.
+    cand_lex_posix = canonicalize_posix_path(cleaned)
+    if cand_real == os.sep and cand_lex_posix == "/":
+        return None
+
+    ws_real = ""
+    ws_lex = ""
+    if workspace_cwd:
+        ws_lex = canonicalize_posix_path(workspace_cwd)
+        try:
+            ws_real = os.path.realpath(workspace_cwd)
+        except OSError:
+            ws_real = workspace_cwd
+
+    is_workspace_root = False
+    rel_candidates: list[str] = []
+    seen_rel: set[str] = set()
+
+    def _add_rel(val: str) -> None:
+        canon = canonicalize_posix_path(val)
+        if not canon or canon in (".", "/"):
+            return
+        if canon not in seen_rel:
+            seen_rel.add(canon)
+            rel_candidates.append(canon)
+
+    if ws_real:
+        if cand_real == ws_real:
+            is_workspace_root = True
+        else:
+            try:
+                rel_real = Path(cand_real).relative_to(Path(ws_real)).as_posix()
+                if rel_real == ".":
+                    is_workspace_root = True
+                else:
+                    _add_rel(rel_real)
+            except ValueError:
+                pass
+
+    if ws_lex:
+        cand_abs_posix = canonicalize_posix_path(cand_abs_lex)
+        ws_lex_clean = ws_lex.rstrip("/")
+        if cand_abs_posix == ws_lex_clean:
+            is_workspace_root = True
+        elif cand_abs_posix.startswith(ws_lex_clean + "/"):
+            _add_rel(cand_abs_posix[len(ws_lex_clean) + 1 :])
+    elif not workspace_cwd:
+        if cand_lex_posix == ".":
+            is_workspace_root = True
+        elif cand_lex_posix and not cand_lex_posix.startswith(("..", "/")):
+            _add_rel(cand_lex_posix)
+
+    if cand_real and cand_real != os.sep:
+        real_posix = canonicalize_posix_path(cand_real)
+        if real_posix and real_posix not in (".", "/"):
+            _add_rel(real_posix)
+
+    if is_workspace_root:
+        if not include_workspace_root:
+            return None
+        if ws_real and os.path.isdir(ws_real):
+            return "." if _workspace_has_existing_vault_paths(globs, ws_real) else None
+        return "."
+
+    prefixes, has_unanchored = _glob_static_ancestor_prefixes(globs)
+    for rel_cand in rel_candidates:
+        if rel_cand in prefixes:
+            return rel_cand
+
+    display_target = rel_candidates[0] if rel_candidates else cand_lex_posix
+
+    if ws_real and cand_real and cand_real != os.sep:
+        cand_prefix = cand_real.rstrip(os.sep) + os.sep
+        for anchor_rel, anchor_real in _glob_anchor_realpaths(globs, ws_real):
+            if not matches_path_globs(anchor_rel, globs, cwd=ws_real, match_dir_prefix=True):
+                continue
+            if cand_real == anchor_real or anchor_real.startswith(cand_prefix):
+                return display_target or anchor_rel
+
+        if has_unanchored and os.path.isdir(cand_real):
+            ws_prefix = ws_real.rstrip(os.sep) + os.sep
+            if cand_real.startswith(ws_prefix) and _dir_has_disk_vault_match(cand_real, ws_real, globs):
+                return display_target
+
+    return None
+
+
+def _glob_anchor_realpaths(globs: Sequence[str], cwd: str) -> list[tuple[str, str]]:
+    """Resolve realpaths of existing vault directory/file anchors derived from globs under cwd."""
+    if not cwd or not globs:
+        return []
+    try:
+        cwd_real = os.path.realpath(cwd)
+    except OSError:
+        return []
+    if not os.path.isdir(cwd_real):
+        return []
+
+    anchors: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add_anchor(rel_posix: str, abs_path: str) -> None:
+        cleaned_rel = canonicalize_posix_path(rel_posix)
+        if not cleaned_rel or cleaned_rel in (".", "/"):
+            return
+        try:
+            if not (os.path.exists(abs_path) or os.path.islink(abs_path)):
+                return
+            real = os.path.realpath(abs_path)
+        except OSError:
+            return
+        key = (cleaned_rel, real)
+        if key not in seen:
+            seen.add(key)
+            anchors.append(key)
+
+    for raw_glob in globs:
+        g_norm = raw_glob.replace("\\", "/").strip()
+        while g_norm.startswith("./"):
+            g_norm = g_norm[2:]
+        if not g_norm:
+            continue
+        parts = [p for p in g_norm.split("/") if p]
+        static_parts: list[str] = []
+        first_meta_idx = -1
+        for idx, seg in enumerate(parts):
+            if any(ch in _GLOB_META_CHARS for ch in seg):
+                first_meta_idx = idx
+                break
+            static_parts.append(seg)
+
+        if static_parts:
+            static_rel = "/".join(static_parts)
+            _add_anchor(static_rel, os.path.join(cwd_real, *static_parts))
+
+        if first_meta_idx != -1 and parts[first_meta_idx] != "**":
+            # Expand the first wildcard segment (e.g. data/hold* from data/hold*/**) to catch symlinked dirs.
+            dir_pat_rel = "/".join(parts[: first_meta_idx + 1])
+            dir_pat_abs = os.path.join(cwd_real, dir_pat_rel)
+            count = 0
+            try:
+                for match_path in glob.iglob(dir_pat_abs, recursive=False):
+                    count += 1
+                    if count > 128:
+                        break
+                    try:
+                        rel_m = os.path.relpath(match_path, cwd_real).replace("\\", "/")
+                    except ValueError:
+                        continue
+                    _add_anchor(rel_m, match_path)
+            except OSError:
+                continue
+    return anchors
 
 
 def _matches_any_glob(norm: str, is_rel: bool, globs: Sequence[str]) -> bool:
@@ -469,6 +953,32 @@ def matches_path_globs(
 
     res_norm, res_is_rel = normalize_rel_path(raw, cwd=cwd)
     _add_candidate(res_norm, res_is_rel)
+
+    if cwd:
+        try:
+            cwd_real = os.path.realpath(cwd)
+            expanded_raw = os.path.expanduser(raw)
+            cand_abs = (
+                expanded_raw if os.path.isabs(expanded_raw) else os.path.join(cwd_real, expanded_raw)
+            )
+            cand_real = os.path.realpath(cand_abs)
+            if cand_real:
+                try:
+                    rel_real = Path(cand_real).relative_to(Path(cwd_real))
+                    _add_candidate(canonicalize_posix_path(rel_real.as_posix()), True)
+                except ValueError:
+                    _add_candidate(canonicalize_posix_path(cand_real), False)
+
+                for anchor_rel, anchor_real in _glob_anchor_realpaths(globs, cwd_real):
+                    if cand_real == anchor_real:
+                        _add_candidate(anchor_rel, True)
+                    else:
+                        prefix_sep = anchor_real.rstrip(os.sep) + os.sep
+                        if cand_real.startswith(prefix_sep):
+                            tail = os.path.relpath(cand_real, anchor_real).replace("\\", "/")
+                            _add_candidate(canonicalize_posix_path(f"{anchor_rel}/{tail}"), True)
+        except OSError:
+            pass
 
     for norm, is_rel in candidates:
         if _matches_any_glob(norm, is_rel, globs):

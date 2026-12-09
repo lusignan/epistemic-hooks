@@ -59,6 +59,10 @@ jobs:
         run: |
           python benchmarks/bench_epistemic.py --assert-p50-ms 10.0 --assert-p99-ms 100.0
 
+      - name: Run violation & provenance corpus benchmark with recall/FPR gates
+        run: |
+          python benchmarks/bench_violation_corpus.py --iterations 5 --assert-recall 1.0 --assert-max-fpr 0.0
+
   typecheck:
     name: Lint & Strict Type Check (ruff + mypy)
     runs-on: ubuntu-latest
@@ -82,4 +86,4 @@ jobs:
 
       - name: Run mypy --strict
         run: |
-          mypy --strict src
+          mypy --strict src benchmarks

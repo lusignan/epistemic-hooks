@@ -12,7 +12,12 @@ if str(_SRC_DIR) not in sys.path:
 
 from epistemic_hooks.adapters import decide, evaluate_payload  # noqa: E402
 from epistemic_hooks.config import EpistemicConfig  # noqa: E402
-from epistemic_hooks.provenance import extract_decimal_figures, extract_write_intents  # noqa: E402
+from epistemic_hooks.provenance import (  # noqa: E402
+    check_numeric_provenance,
+    extract_decimal_figures,
+    extract_empirical_figures,
+    extract_write_intents,
+)
 from epistemic_hooks.transcript import clear_transcript_cache, read_transcript  # noqa: E402
 from tests.helpers import write_jsonl  # noqa: E402
 
@@ -316,11 +321,112 @@ class TestNumericProvenance(unittest.TestCase):
     def test_inline_backticks_and_thinking_blocks_excluded_from_decimal_figures(self) -> None:
         sample = (
             "<thinking>Hypothetical latency 99.11 ms.</thinking>\n"
-            "Example threshold `0.75` and `12.34` in code span.\n"
+            "Example threshold `0.75` and `12.34` in code span, call `foo(0.75)`.\n"
             "Measured p99: 42.50 ms.\n"
         )
-        self.assertEqual(extract_decimal_figures(sample), ("42.50",))
-        self.assertEqual(extract_decimal_figures(sample, include_inline_code=True), ("0.75", "12.34", "42.50"))
+        self.assertEqual(
+            extract_decimal_figures(sample, include_inline_code=False),
+            ("42.50",),
+        )
+        self.assertEqual(
+            extract_decimal_figures(sample, include_inline_code=True),
+            ("0.75", "12.34", "42.50"),
+        )
+        self.assertEqual(
+            extract_decimal_figures(sample),
+            ("0.75", "12.34", "42.50"),
+        )
+
+        selective_sample = (
+            "Metrics: `0.900848`, `-0.003681`, `4.23 ms`, `AUC=0.9139`, "
+            "`Brier: 0.0982`, `p=0.0012`, `RMSE=51.77`.\n"
+            "Non-metrics: `src/model_v2.1.py`, `foo/bar_0.5.json`, `v1.2.3`, "
+            "`Python 3.11`, `0.2.0`, `127.0.0.1:8080`, `2026-12-08`, "
+            "`--tol=1e-6`, `-n 0.5`, `foo(0.75)`, `x = bar(12.34)`.\n"
+        )
+        self.assertEqual(
+            extract_decimal_figures(selective_sample),
+            ("0.900848", "-0.003681", "4.23", "0.9139", "0.0982", "0.0012", "51.77"),
+        )
+        self.assertEqual(
+            extract_decimal_figures(selective_sample, include_inline_code=False),
+            (),
+        )
+
+    def test_selective_inline_code_metric_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "repo"
+            ws.mkdir()
+            tr = write_jsonl(
+                Path(tmp) / "transcript.jsonl",
+                [
+                    {"step_index": 1, "type": "USER_INPUT", "content": "Run eval and update STATUS.md"},
+                    {
+                        "step_index": 2,
+                        "type": "TOOL_RESULT",
+                        "content": (
+                            "AUC=0.9139 acc=94.2% speedup=2.5x passed=12/15 latency=4.23 ms"
+                        ),
+                    },
+                ],
+            )
+            snapshot = read_transcript(tr)
+            cfg = EpistemicConfig(provenance_mode="strict")
+
+            ungrounded_doc = (
+                "Metrics: `0.9139`, `94.2%`, `2.5x`, `12/15`, `AUC=0.9139`, `4.23 ms`, `98.6%`.\n"
+            )
+            empty_snapshot = read_transcript(
+                write_jsonl(
+                    Path(tmp) / "empty.jsonl",
+                    [{"step_index": 1, "type": "USER_INPUT", "content": "Update STATUS.md"}],
+                )
+            )
+            intents_ungrounded = extract_write_intents(
+                "Write",
+                {"file_path": "STATUS.md", "content": ungrounded_doc},
+                cfg,
+                cwd=str(ws),
+            )
+            res_default = check_numeric_provenance(
+                intents_ungrounded[0], empty_snapshot, cfg, cwd=str(ws)
+            )
+            self.assertEqual(res_default.action, "deny")
+            for fig in ("0.9139", "94.2", "2.5x", "12/15", "4.23", "98.6"):
+                self.assertIn(fig, res_default.unverified_figures)
+
+            res_strip_all = check_numeric_provenance(
+                intents_ungrounded[0],
+                empty_snapshot,
+                cfg,
+                cwd=str(ws),
+                include_inline_code=False,
+            )
+            self.assertEqual(res_strip_all.action, "allow")
+
+            grounded_doc = (
+                "Measured `0.9139`, `94.2%`, `2.5x`, `12/15`, `AUC=0.9139`, and `4.23 ms`.\n"
+                "Code refs: `src/model_v2.1.py`, `foo/bar_0.5.json`, `v1.2.3`, `Python 3.11`, "
+                "`0.2.0`, `127.0.0.1:8080`, `2026-12-08`, `--tol=1e-6`, `-n 0.5`, "
+                "`foo(0.75)`, `x = bar(12.34)`.\n"
+            )
+            intents_grounded = extract_write_intents(
+                "Write",
+                {"file_path": "STATUS.md", "content": grounded_doc},
+                cfg,
+                cwd=str(ws),
+            )
+            res_grounded = check_numeric_provenance(
+                intents_grounded[0], snapshot, cfg, cwd=str(ws)
+            )
+            self.assertEqual(res_grounded.action, "allow", msg=res_grounded.reason)
+
+            self.assertEqual(
+                extract_empirical_figures(
+                    "Code `foo(0.75)` and `src/model_v2.1.py` vs metric `94.2%` and `1.82x`."
+                ),
+                ("94.2", "1.82x"),
+            )
 
     def test_append_multi_occurrence_and_hardened_shell_writes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

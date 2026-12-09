@@ -5,6 +5,7 @@ import json
 import os
 import re
 from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -68,6 +69,15 @@ _WRITE_TOOL_NAMES: frozenset[str] = frozenset(
     }
 )
 
+_SHELL_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "Bash",
+        "run_command",
+        "execute_command",
+        "run_shell_command",
+    }
+)
+
 _WRITE_TARGET_ARG_KEYS: tuple[str, ...] = ("file_path", "Path", "TargetFile", "path")
 
 _CACHE_MAX_ENTRIES = 8
@@ -88,6 +98,15 @@ class NormalizedTurn:
 
 
 @dataclass(frozen=True)
+class ToolEvidence:
+    """Single tool-result output paired with its originating tool name and shell command."""
+
+    output: str
+    tool_name: str = ""
+    command: str = ""
+
+
+@dataclass(frozen=True)
 class TranscriptSnapshot:
     """Immutable view of scanned tool evidence and current-turn assistant/tool activity."""
 
@@ -101,6 +120,7 @@ class TranscriptSnapshot:
     evidence_joined: str = ""
     unreadable_reason: str = ""
     write_targets: tuple[str, ...] = ()
+    evidence_entries: tuple[ToolEvidence, ...] = ()
 
     @property
     def unreadable(self) -> bool:
@@ -128,6 +148,7 @@ class TranscriptSnapshot:
             evidence_joined="",
             unreadable_reason=unreadable_reason,
             write_targets=(),
+            evidence_entries=(),
         )
 
     def with_last_assistant_message(self, message: str) -> TranscriptSnapshot:
@@ -150,6 +171,7 @@ class TranscriptSnapshot:
             evidence_joined=self.evidence_joined,
             unreadable_reason=self.unreadable_reason,
             write_targets=self.write_targets,
+            evidence_entries=self.evidence_entries,
         )
 
 
@@ -246,11 +268,23 @@ def strip_fenced_code_blocks(text: str) -> str:
     return "\n".join(out_lines) + suffix
 
 
-def strip_inline_code_spans(text: str) -> str:
-    """Replace inline Markdown backtick code spans with spaces of equal length."""
+def strip_inline_code_spans(
+    text: str,
+    *,
+    keep: Callable[[str], bool] | None = None,
+) -> str:
+    """Replace inline Markdown backtick code spans with spaces of equal length unless kept."""
     if "`" not in text:
         return text
-    return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
+    if keep is None:
+        return _INLINE_CODE_RE.sub(lambda m: " " * len(m.group(0)), text)
+
+    def _replace(match: re.Match[str]) -> str:
+        if keep(match.group(2)):
+            return match.group(0)
+        return " " * len(match.group(0))
+
+    return _INLINE_CODE_RE.sub(_replace, text)
 
 
 def strip_code_spans(text: str) -> str:
@@ -294,8 +328,8 @@ def _extract_text_fragments(val: Any, exclude_keys: frozenset[str] = frozenset()
     return out
 
 
-def _extract_antigravity_tool_calls(row: dict[str, Any]) -> list[tuple[str, str]]:
-    calls: list[tuple[str, str]] = []
+def _extract_antigravity_tool_calls_with_ids(row: dict[str, Any]) -> list[tuple[str, str, str]]:
+    calls: list[tuple[str, str, str]] = []
     raw_calls = row.get("tool_calls")
     if not isinstance(raw_calls, list):
         raw_calls = row.get("toolCalls")
@@ -303,6 +337,7 @@ def _extract_antigravity_tool_calls(row: dict[str, Any]) -> list[tuple[str, str]
         for item in raw_calls:
             if not isinstance(item, dict):
                 continue
+            call_id = str(item.get("id") or item.get("call_id") or item.get("tool_call_id") or "").strip()
             fn = item.get("function")
             if isinstance(fn, dict):
                 name = str(fn.get("name") or item.get("name") or "").strip()
@@ -311,13 +346,40 @@ def _extract_antigravity_tool_calls(row: dict[str, Any]) -> list[tuple[str, str]
                 name = str(item.get("name") or item.get("tool_name") or "").strip()
                 args = item.get("args", item.get("arguments", item.get("input")))
             if name:
-                calls.append((name, _serialize_value(args)))
+                calls.append((call_id, name, _serialize_value(args)))
     elif row.get("type") == "TOOL_CALL":
+        call_id = str(row.get("id") or row.get("call_id") or row.get("tool_call_id") or "").strip()
         name = str(row.get("name") or row.get("tool_name") or "").strip()
         args = row.get("args", row.get("arguments", row.get("input", row.get("content"))))
         if name:
-            calls.append((name, _serialize_value(args)))
+            calls.append((call_id, name, _serialize_value(args)))
     return calls
+
+
+def _extract_antigravity_tool_calls(row: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(name, sargs) for _, name, sargs in _extract_antigravity_tool_calls_with_ids(row)]
+
+
+def _extract_command_from_args(tool_name: str, serialized_args: str) -> str:
+    if not serialized_args:
+        return ""
+    short_name = tool_name.strip().split(":")[-1].split(".")[-1]
+    is_shell = tool_name.strip() in _SHELL_TOOL_NAMES or short_name in _SHELL_TOOL_NAMES
+    try:
+        parsed: Any = json.loads(serialized_args)
+    except ValueError:
+        return serialized_args if is_shell else ""
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except ValueError:
+            return parsed if is_shell else ""
+    if isinstance(parsed, dict):
+        for key in ("command", "CommandLine", "cmd"):
+            val = parsed.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
 
 
 def _read_tail_jsonl(path: Path, scan_bytes: int, max_rows: int) -> tuple[list[dict[str, Any]], str]:
@@ -443,11 +505,37 @@ def _parse_rows(
     hydrated_steps: tuple[int, ...],
 ) -> TranscriptSnapshot:
     evidence_blobs: list[str] = []
+    evidence_entries: list[ToolEvidence] = []
+    call_by_id: dict[str, tuple[str, str]] = {}
+    pending_calls: list[tuple[str, str]] = []
     current_turn_assistant_texts: list[str] = []
     current_turn_tool_calls: list[tuple[str, str]] = []
     current_turn_write_targets: list[str] = []
     latest_user_input = ""
     turns: list[NormalizedTurn] = []
+
+    def _register_call(call_id: str, tool_name: str, serialized_args: str) -> None:
+        cmd_str = _extract_command_from_args(tool_name, serialized_args)
+        pair = (tool_name, cmd_str)
+        if call_id:
+            call_by_id[call_id] = pair
+        pending_calls.append(pair)
+
+    def _resolve_call_for_result(
+        result_id: str,
+        inline_command: str = "",
+        inline_tool_name: str = "",
+    ) -> tuple[str, str]:
+        if inline_command:
+            return inline_tool_name, inline_command
+        if result_id and result_id in call_by_id:
+            matched = call_by_id[result_id]
+            if matched in pending_calls:
+                pending_calls.remove(matched)
+            return matched
+        if pending_calls:
+            return pending_calls.pop(0)
+        return inline_tool_name, ""
 
     for idx, row in enumerate(rows):
         step_raw = row.get("step_index")
@@ -469,6 +557,7 @@ def _parse_rows(
                     current_turn_assistant_texts = []
                     current_turn_tool_calls = []
                     current_turn_write_targets = []
+                    pending_calls = []
                     latest_user_input = text
                     turns.append(
                         NormalizedTurn(index=idx, role="user", text=text, step_index=step_idx)
@@ -484,52 +573,67 @@ def _parse_rows(
                 if prose.strip():
                     current_turn_assistant_texts.append(prose)
 
-                calls = _extract_antigravity_tool_calls(row)
-                call_evidence: list[str] = []
-                for tool_name, serialized_args in calls:
+                calls_with_ids = _extract_antigravity_tool_calls_with_ids(row)
+                calls: list[tuple[str, str]] = []
+                for call_id, tool_name, serialized_args in calls_with_ids:
+                    calls.append((tool_name, serialized_args))
                     current_turn_tool_calls.append((tool_name, serialized_args))
+                    _register_call(call_id, tool_name, serialized_args)
                     target = _extract_write_target_from_call(tool_name, serialized_args)
                     if target and target not in current_turn_write_targets:
                         current_turn_write_targets.append(target)
-                    if serialized_args:
-                        evidence_blobs.append(serialized_args)
-                        call_evidence.append(serialized_args)
                 turns.append(
                     NormalizedTurn(
                         index=idx,
                         role="assistant",
                         text=prose,
                         tool_calls=tuple(calls),
-                        evidence=tuple(call_evidence),
+                        evidence=(),
                         step_index=step_idx,
                     )
                 )
                 continue
 
             if rtype == "TOOL_CALL":
-                calls = _extract_antigravity_tool_calls(row)
-                call_evidence = []
-                for tool_name, serialized_args in calls:
+                calls_with_ids = _extract_antigravity_tool_calls_with_ids(row)
+                calls = []
+                for call_id, tool_name, serialized_args in calls_with_ids:
+                    calls.append((tool_name, serialized_args))
                     current_turn_tool_calls.append((tool_name, serialized_args))
+                    _register_call(call_id, tool_name, serialized_args)
                     target = _extract_write_target_from_call(tool_name, serialized_args)
                     if target and target not in current_turn_write_targets:
                         current_turn_write_targets.append(target)
-                    if serialized_args:
-                        evidence_blobs.append(serialized_args)
-                        call_evidence.append(serialized_args)
                 turns.append(
                     NormalizedTurn(
                         index=idx,
                         role="assistant",
                         text="",
                         tool_calls=tuple(calls),
-                        evidence=tuple(call_evidence),
+                        evidence=(),
                         step_index=step_idx,
                     )
                 )
                 continue
 
             if rtype in ("TOOL_RESULT", "GENERIC"):
+                res_id = str(
+                    row.get("tool_call_id") or row.get("call_id") or row.get("tool_use_id") or ""
+                ).strip()
+                inline_tname = str(row.get("tool_name") or row.get("name") or "").strip()
+                inline_cmd = ""
+                for ckey in ("command", "CommandLine", "cmd"):
+                    cval = row.get(ckey)
+                    if isinstance(cval, str) and cval.strip():
+                        inline_cmd = cval
+                        break
+                if not inline_cmd and isinstance(row.get("tool_input"), dict):
+                    inline_cmd = _extract_command_from_args(
+                        inline_tname, _serialize_value(row["tool_input"])
+                    )
+                tname, cmd_str = _resolve_call_for_result(
+                    res_id, inline_command=inline_cmd, inline_tool_name=inline_tname
+                )
                 blobs: list[str] = []
                 for field in ("content", "output", "result", "stdout", "stderr", "tool_output", "response"):
                     if field in row:
@@ -543,6 +647,10 @@ def _parse_rows(
                                 blobs.append(ser)
                 if blobs:
                     evidence_blobs.extend(blobs)
+                    for blob in blobs:
+                        evidence_entries.append(
+                            ToolEvidence(output=blob, tool_name=tname, command=cmd_str)
+                        )
                 turns.append(
                     NormalizedTurn(
                         index=idx,
@@ -572,6 +680,7 @@ def _parse_rows(
         content = msg.get("content")
 
         if role == "user":
+            row_matched_call: tuple[str, str] | None = None
             if isinstance(content, list):
                 user_texts: list[str] = []
                 result_blobs: list[str] = []
@@ -584,18 +693,29 @@ def _parse_rows(
                         btype = str(block.get("type") or "").lower()
                         if btype == "tool_result":
                             saw_tool_result = True
+                            block_id = str(
+                                block.get("tool_use_id") or block.get("call_id") or ""
+                            ).strip()
+                            tname, cmd_str = _resolve_call_for_result(block_id)
+                            row_matched_call = (tname, cmd_str)
+                            block_blobs: list[str] = []
                             tr_content = block.get("content")
                             if isinstance(tr_content, str):
                                 if tr_content:
-                                    result_blobs.append(tr_content)
+                                    block_blobs.append(tr_content)
                             else:
                                 frags = _extract_text_fragments(tr_content)
                                 if frags:
-                                    result_blobs.extend(frags)
+                                    block_blobs.extend(frags)
                                 else:
                                     ser = _serialize_value(tr_content)
                                     if ser:
-                                        result_blobs.append(ser)
+                                        block_blobs.append(ser)
+                            for bb in block_blobs:
+                                result_blobs.append(bb)
+                                evidence_entries.append(
+                                    ToolEvidence(output=bb, tool_name=tname, command=cmd_str)
+                                )
                         elif btype == "text":
                             txt = str(block.get("text") or "")
                             if txt.strip():
@@ -616,6 +736,8 @@ def _parse_rows(
                     current_turn_assistant_texts = []
                     current_turn_tool_calls = []
                     current_turn_write_targets = []
+                    if not saw_tool_result:
+                        pending_calls = []
                     latest_user_input = combined
                     turns.append(
                         NormalizedTurn(
@@ -629,6 +751,7 @@ def _parse_rows(
                 current_turn_assistant_texts = []
                 current_turn_tool_calls = []
                 current_turn_write_targets = []
+                pending_calls = []
                 latest_user_input = content
                 turns.append(NormalizedTurn(index=idx, role="user", text=content))
 
@@ -637,13 +760,20 @@ def _parse_rows(
                 tur = row["toolUseResult"]
                 ser = _serialize_value(tur)
                 if ser:
+                    if row_matched_call is not None:
+                        tur_tname, tur_cmd = row_matched_call
+                    else:
+                        tur_id = str(row.get("tool_use_id") or "").strip()
+                        tur_tname, tur_cmd = _resolve_call_for_result(tur_id)
                     evidence_blobs.append(ser)
+                    evidence_entries.append(
+                        ToolEvidence(output=ser, tool_name=tur_tname, command=tur_cmd)
+                    )
             continue
 
         if role == "assistant":
             prose_items: list[str] = []
             cc_calls: list[tuple[str, str]] = []
-            call_ev: list[str] = []
             if isinstance(content, str):
                 if content:
                     prose_items.append(content)
@@ -663,15 +793,14 @@ def _parse_rows(
                         elif btype == "tool_use":
                             tname = str(block.get("name") or "").strip()
                             targs = _serialize_value(block.get("input"))
+                            tid = str(block.get("id") or "").strip()
                             if tname:
                                 cc_calls.append((tname, targs))
                                 current_turn_tool_calls.append((tname, targs))
+                                _register_call(tid, tname, targs)
                                 target = _extract_write_target_from_call(tname, targs)
                                 if target and target not in current_turn_write_targets:
                                     current_turn_write_targets.append(target)
-                                if targs:
-                                    evidence_blobs.append(targs)
-                                    call_ev.append(targs)
             prose_joined = strip_thinking_blocks("\n".join(prose_items))
             if prose_joined.strip():
                 current_turn_assistant_texts.append(prose_joined)
@@ -681,15 +810,22 @@ def _parse_rows(
                     role="assistant",
                     text=prose_joined,
                     tool_calls=tuple(cc_calls),
-                    evidence=tuple(call_ev),
+                    evidence=(),
                 )
             )
             continue
 
         if role in ("tool", "tool_result"):
+            res_id = str(
+                row.get("tool_call_id") or row.get("tool_use_id") or row.get("call_id") or ""
+            ).strip()
+            tname, cmd_str = _resolve_call_for_result(res_id)
             ser = _serialize_value(content if content is not None else row.get("output"))
             if ser:
                 evidence_blobs.append(ser)
+                evidence_entries.append(
+                    ToolEvidence(output=ser, tool_name=tname, command=cmd_str)
+                )
             turns.append(
                 NormalizedTurn(
                     index=idx,
@@ -710,6 +846,7 @@ def _parse_rows(
         hydrated_steps=hydrated_steps,
         evidence_joined="\n".join(evidence_tuple),
         write_targets=tuple(current_turn_write_targets),
+        evidence_entries=tuple(evidence_entries),
     )
 
 

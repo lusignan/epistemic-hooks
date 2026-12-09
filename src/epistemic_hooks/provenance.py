@@ -7,7 +7,7 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from .config import EpistemicConfig, matches_governed_doc
 from .transcript import (
@@ -43,20 +43,128 @@ SHELL_COMMAND_TOOLS: frozenset[str] = frozenset(
 _ISO_DATE_TIME_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b"
 )
-_SEMVER_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b")
-_GIT_RANGE_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\.{2,3}[0-9a-fA-F]{7,40}\b")
-_SECTION_LINE_PREFIX_RE = re.compile(
-    r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\d+\.\d+(?:\.\d+)*\.?(?=[ \t]+\S)"
+_SLASH_DATE_3PART_RE = re.compile(r"\b\d{1,4}/\d{1,2}/\d{1,4}\b")
+_SLASH_YEAR_MONTH_RE = re.compile(
+    r"\b(?:(?:19|20)\d{2}/(?:0?[1-9]|1[0-2])|(?:0?[1-9]|1[0-2])/(?:19|20)\d{2})\b"
 )
-_INLINE_SECTION_REF_RE = re.compile(
-    r"\b(?:Section|Sec\.?|Chapter|Table|Figure|Fig\.?|Step|Part|Appendix)\s+\d+\.\d+(?:\.\d+)*\b",
+_SLASH_LEADING_ZERO_DATE_RE = re.compile(
+    r"(?<![\w.:/-])(?:0\d/\d{1,2}|\d{1,2}/0\d)(?![\w./:-])"
+)
+_CONTEXTUAL_DATE_SLASH_RE = re.compile(
+    r"\b(?:date|dated|on|as\s+of|since|before|after|until|by|updated|released|created)\s*[:=]?\s*"
+    r"(?:[1-9]|1[0-2])/(?:[1-9]|[12]\d|3[01])\b",
     re.IGNORECASE,
 )
-_SECTION_SYMBOL_REF_RE = re.compile(r"§\s*\d+\.\d+(?:\.\d+)*\b")
+_SEMVER_RE = re.compile(r"\bv?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?\b")
+_VERSION_STRING_RE = re.compile(
+    r"(?:\b(?:version|ver\.?)\s+v?\d+(?:\.\d+)*[xX]?\b"
+    r"|\bv\d+(?:\.\d+)+[xX]?\b"
+    r"|\b(?:python|node|go|rust|ruby|java|redis|postgres|postgresql|sqlite|"
+    r"ubuntu|debian|macos|cuda|torch|pytorch|numpy|scipy|http|tls|ssl|oauth|openapi)"
+    r"\s*[/ ]\s*v?\d+(?:\.\d+)+[xX]?\b)",
+    re.IGNORECASE,
+)
+_GIT_RANGE_RE = re.compile(r"\b[0-9a-fA-F]{7,40}\.{2,3}[0-9a-fA-F]{7,40}\b")
+_LINE_REF_RE = re.compile(
+    r"(?:#L\d+(?:-L?\d+)?\b|\bL\d+(?:[-/]L?\d+)?\b|(?<=\w):\d+(?::\d+)+\b|"
+    r"\blines?\s+\d+(?:\s*[-/]\s*\d+)?\b)",
+    re.IGNORECASE,
+)
+_SECTION_LINE_PREFIX_RE = re.compile(
+    r"(?m)^[ \t]*(?:#{1,6}[ \t]+)?\d+(?:[./]\d+)+\.?(?=[ \t]+\S)"
+)
+_INLINE_SECTION_REF_RE = re.compile(
+    r"\b(?:Section|Sec\.?|Chapter|Table|Figure|Fig\.?|Step|Part|Phase|Appendix|Page|Slide)\s+"
+    r"\d+(?:[./]\d+)*\b",
+    re.IGNORECASE,
+)
+_SECTION_SYMBOL_REF_RE = re.compile(r"§\s*\d+(?:[./]\d+)*\b")
 _MD_LINK_URL_RE = re.compile(r"\]\([^)\n]+\)")
+_RAW_URL_RE = re.compile(r"\b(?:https?|ftp|file)://[^\s<>\"'`\)\]]+", re.IGNORECASE)
+_IDIOM_RATIO_RE = re.compile(r"(?<![\w.:/-])24/7(?![\w./:-])")
+
+_METRIC_UNIT_PATTERN = (
+    r"(?:ns|us|\u00b5s|\u03bcs|ms|s|sec|secs|min|mins|hr|hrs|"
+    r"hz|khz|mhz|ghz|kb|mb|gb|tb|kib|mib|gib|tib|"
+    r"bps|kbps|mbps|gbps|fps|rps|qps|tps|pp|pt|pts|db|"
+    r"tok/s|tokens/s|req/s|ops/s|it/s)"
+)
+_DECIMAL_CORE_PATTERN = r"[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+"
+_INT_CORE_PATTERN = r"(?:\d{1,3}(?:,\d{3})+|\d+)"
+_PURE_METRIC_VALUE_RE = re.compile(
+    rf"^(?:"
+    rf"{_DECIMAL_CORE_PATTERN}(?:\s*%|[xX\u00d7]|\s+{_METRIC_UNIT_PATTERN})?"
+    rf"|[+-]?{_INT_CORE_PATTERN}\s*%"
+    rf"|{_INT_CORE_PATTERN}[xX\u00d7]"
+    rf"|\d{{1,6}}/\d{{1,6}}"
+    rf")$",
+    re.IGNORECASE,
+)
+_METRIC_KV_RE = re.compile(
+    r"^([A-Za-z][A-Za-z0-9_-]*(?:\s+[A-Za-z0-9_-]+(?=\s*:))?)\s*(?:=|:)\s*(.+)$"
+)
+_NON_METRIC_INLINE_KEYS: frozenset[str] = frozenset(
+    {
+        "version",
+        "ver",
+        "python",
+        "node",
+        "go",
+        "rust",
+        "ruby",
+        "java",
+        "redis",
+        "postgres",
+        "postgresql",
+        "sqlite",
+        "ubuntu",
+        "debian",
+        "macos",
+        "cuda",
+        "torch",
+        "pytorch",
+        "numpy",
+        "scipy",
+        "http",
+        "https",
+        "tls",
+        "ssl",
+        "oauth",
+        "openapi",
+        "line",
+        "lines",
+        "section",
+        "sec",
+        "chapter",
+        "table",
+        "figure",
+        "fig",
+        "step",
+        "part",
+        "phase",
+        "appendix",
+        "page",
+        "slide",
+        "date",
+        "dated",
+        "port",
+        "pid",
+        "uid",
+        "gid",
+    }
+)
 
 DECIMAL_FIGURE_RE = re.compile(
     r"(?<![\w.:/-])-?(?:\d{1,3}(?:,\d{3})+|\d+)\.\d+(?![\w:/-]|\.\d|\d)"
+)
+INTEGER_PERCENT_RE = re.compile(
+    r"(?<![\w.:/-])[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)%(?!\w)"
+)
+MULTIPLIER_FIGURE_RE = re.compile(
+    r"(?<![\w.:/-])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?[xX\u00d7](?![\w/-]|\.\w)"
+)
+SCORE_RATIO_RE = re.compile(
+    r"(?<![\w.:/-])\d{1,6}/\d{1,6}(?![\w/:-]|\.\d)"
 )
 
 _HEREDOC_RE = re.compile(
@@ -724,26 +832,73 @@ def _read_existing_file(target_path: str, cwd: str = "") -> str:
     return ""
 
 
-def _scrub_non_empirical_numbers(text: str, *, include_inline_code: bool = False) -> str:
+def _is_pure_metric_value(value: str) -> bool:
+    """Return True if value is a standalone empirical metric literal with optional unit."""
+    if not _PURE_METRIC_VALUE_RE.fullmatch(value):
+        return False
+    if "/" in value:
+        _, denom = value.split("/", 1)
+        if value == "24/7" or int(denom) == 0:
+            return False
+    return not (value[-1] in ("x", "X", "\u00d7") and value[:-1] == "0")
+
+
+def _is_metric_inline_code_span(inner: str) -> bool:
+    """Return True if an inline code span holds only a metric literal or key=value/key: value metric."""
+    text = inner.strip()
+    if not text or "\n" in text:
+        return False
+    if _is_pure_metric_value(text):
+        return True
+    kv_match = _METRIC_KV_RE.match(text)
+    if kv_match is None:
+        return False
+    key = kv_match.group(1)
+    value = kv_match.group(2).strip()
+    if key.split()[0].lower() in _NON_METRIC_INLINE_KEYS:
+        return False
+    return _is_pure_metric_value(value)
+
+
+def _strip_non_metric_inline_code_spans(text: str) -> str:
+    """Strip inline backtick code spans except pure empirical metric literals and annotations."""
+    return strip_inline_code_spans(text, keep=_is_metric_inline_code_span)
+
+
+def _scrub_non_empirical_numbers(
+    text: str,
+    *,
+    include_inline_code: bool | Literal["metrics"] = "metrics",
+) -> str:
     cleaned = strip_fenced_code_blocks(strip_thinking_blocks(text))
     cleaned = _MD_LINK_URL_RE.sub("]()", cleaned)
+    cleaned = _RAW_URL_RE.sub(" ", cleaned)
     if not include_inline_code:
         cleaned = strip_inline_code_spans(cleaned)
+    elif include_inline_code == "metrics":
+        cleaned = _strip_non_metric_inline_code_spans(cleaned)
     cleaned = _ISO_DATE_TIME_RE.sub(" ", cleaned)
+    cleaned = _SLASH_DATE_3PART_RE.sub(" ", cleaned)
+    cleaned = _SLASH_YEAR_MONTH_RE.sub(" ", cleaned)
+    cleaned = _SLASH_LEADING_ZERO_DATE_RE.sub(" ", cleaned)
+    cleaned = _CONTEXTUAL_DATE_SLASH_RE.sub(" ", cleaned)
     cleaned = _SEMVER_RE.sub(" ", cleaned)
+    cleaned = _VERSION_STRING_RE.sub(" ", cleaned)
     cleaned = _GIT_RANGE_RE.sub(" ", cleaned)
+    cleaned = _LINE_REF_RE.sub(" ", cleaned)
     cleaned = _SECTION_LINE_PREFIX_RE.sub(" ", cleaned)
     cleaned = _INLINE_SECTION_REF_RE.sub(" ", cleaned)
     cleaned = _SECTION_SYMBOL_REF_RE.sub(" ", cleaned)
+    cleaned = _IDIOM_RATIO_RE.sub(" ", cleaned)
     return cleaned
 
 
 def extract_decimal_figures(
     text: str,
     *,
-    include_inline_code: bool = False,
+    include_inline_code: bool | Literal["metrics"] = "metrics",
 ) -> tuple[str, ...]:
-    """Extract deduplicated decimal figures outside code spans, thinking blocks, dates, and headings."""
+    """Extract deduplicated decimal figures outside non-metric code spans, thinking blocks, dates, and headings."""
     cleaned = _scrub_non_empirical_numbers(text, include_inline_code=include_inline_code)
     seen: set[str] = set()
     ordered: list[str] = []
@@ -755,20 +910,88 @@ def extract_decimal_figures(
     return tuple(ordered)
 
 
-def _figure_variants(figure: str) -> tuple[str, ...]:
-    raw = figure.replace(",", "")
-    unsigned_raw = raw.lstrip("-")
-    unsigned_exact = figure.lstrip("-")
-    variants: list[str] = [figure, raw, unsigned_exact, unsigned_raw]
+def extract_empirical_figures(
+    text: str,
+    *,
+    include_inline_code: bool | Literal["metrics"] = "metrics",
+) -> tuple[str, ...]:
+    """Extract deduplicated empirical figures: decimals, integer percentages, multipliers, and score ratios."""
+    cleaned = _scrub_non_empirical_numbers(text, include_inline_code=include_inline_code)
+    spans: list[tuple[int, int, str]] = []
 
-    # Also build comma-formatted variant if integer portion >= 1,000.
-    if "." in unsigned_raw:
-        int_str, frac_str = unsigned_raw.split(".", 1)
-        if int_str.isdigit() and len(int_str) >= 4:
-            comma_unsigned = f"{int(int_str):,}.{frac_str}"
-            variants.append(comma_unsigned)
-            if raw.startswith("-"):
-                variants.append(f"-{comma_unsigned}")
+    for match in DECIMAL_FIGURE_RE.finditer(cleaned):
+        spans.append((match.start(), match.end(), match.group(0)))
+
+    for match in INTEGER_PERCENT_RE.finditer(cleaned):
+        spans.append((match.start(), match.end(), match.group(0)))
+
+    for match in MULTIPLIER_FIGURE_RE.finditer(cleaned):
+        fig = match.group(0)
+        if fig[:-1] == "0":
+            continue
+        spans.append((match.start(), match.end(), fig))
+
+    for match in SCORE_RATIO_RE.finditer(cleaned):
+        fig = match.group(0)
+        _, denom_str = fig.split("/", 1)
+        try:
+            if int(denom_str) == 0:
+                continue
+        except ValueError:
+            continue
+        spans.append((match.start(), match.end(), fig))
+
+    # Prefer earlier start, then longer match when two patterns overlap (e.g. 2.5x vs 2.5).
+    spans.sort(key=lambda item: (item[0], -(item[1] - item[0])))
+    filtered: list[str] = []
+    seen: set[str] = set()
+    last_end = -1
+    for start, end, fig in spans:
+        if start < last_end:
+            continue
+        last_end = end
+        if fig not in seen:
+            seen.add(fig)
+            filtered.append(fig)
+    return tuple(filtered)
+
+
+def _figure_variants(figure: str) -> tuple[str, ...]:
+    variants: list[str] = [figure]
+
+    if figure.endswith("%"):
+        body = figure[:-1]
+        raw_body = body.replace(",", "")
+        unsigned_body = raw_body.lstrip("+-")
+        variants.extend([f"{raw_body}%", f"{unsigned_body}%", f"{raw_body} %", f"{unsigned_body} %"])
+        if unsigned_body.isdigit() and len(unsigned_body) >= 4:
+            comma_u = f"{int(unsigned_body):,}%"
+            variants.append(comma_u)
+            if raw_body.startswith("-"):
+                variants.append(f"-{comma_u}")
+    elif figure.endswith(("x", "X", "\u00d7")):
+        body = figure[:-1]
+        raw_body = body.replace(",", "")
+        for suffix in ("x", "X", "\u00d7"):
+            variants.append(f"{body}{suffix}")
+            variants.append(f"{raw_body}{suffix}")
+    elif "/" in figure:
+        left, right = figure.split("/", 1)
+        variants.extend([f"{left}/{right}", f"{left} / {right}"])
+    else:
+        raw = figure.replace(",", "")
+        unsigned_raw = raw.lstrip("-")
+        unsigned_exact = figure.lstrip("-")
+        variants.extend([raw, unsigned_exact, unsigned_raw])
+
+        # Also build comma-formatted variant if integer portion >= 1,000.
+        if "." in unsigned_raw:
+            int_str, frac_str = unsigned_raw.split(".", 1)
+            if int_str.isdigit() and len(int_str) >= 4:
+                comma_unsigned = f"{int(int_str):,}.{frac_str}"
+                variants.append(comma_unsigned)
+                if raw.startswith("-"):
+                    variants.append(f"-{comma_unsigned}")
 
     dedup: list[str] = []
     seen: set[str] = set()
@@ -780,9 +1003,13 @@ def _figure_variants(figure: str) -> tuple[str, ...]:
 
 
 def _contains_figure_with_boundary(haystack: str, needle: str) -> bool:
-    """Fast substring check with digit and decimal-point boundary validation."""
+    """Fast substring check with digit, decimal-point, multiplier, and ratio boundary validation."""
     if not haystack or not needle:
         return False
+    is_multiplier = needle.endswith(("x", "X", "\u00d7"))
+    is_percent = needle.endswith("%")
+    is_ratio = "/" in needle
+
     start = 0
     nlen = len(needle)
     hlen = len(haystack)
@@ -790,27 +1017,118 @@ def _contains_figure_with_boundary(haystack: str, needle: str) -> bool:
         idx = haystack.find(needle, start)
         if idx == -1:
             return False
-        before_ok = idx == 0 or (
-            not haystack[idx - 1].isdigit() and haystack[idx - 1] != "."
-        )
         end = idx + nlen
-        after_ok = end == hlen or (
-            not haystack[end].isdigit()
-            and not (haystack[end] == "." and end + 1 < hlen and haystack[end + 1].isdigit())
-        )
+        if is_multiplier:
+            before_ok = idx == 0 or (
+                not haystack[idx - 1].isalnum() and haystack[idx - 1] not in (".", "_")
+            )
+            after_ok = end == hlen or (not haystack[end].isalnum() and haystack[end] != "_")
+        elif is_ratio:
+            before_ok = idx == 0 or (
+                not haystack[idx - 1].isdigit() and haystack[idx - 1] not in (".", "/")
+            )
+            after_ok = end == hlen or (
+                not haystack[end].isdigit() and haystack[end] not in (".", "/")
+            )
+        elif is_percent:
+            before_ok = idx == 0 or (not haystack[idx - 1].isdigit() and haystack[idx - 1] != ".")
+            after_ok = end == hlen or not haystack[end].isalnum()
+        else:
+            before_ok = idx == 0 or (not haystack[idx - 1].isdigit() and haystack[idx - 1] != ".")
+            after_ok = end == hlen or (
+                not haystack[end].isdigit()
+                and not (haystack[end] == "." and end + 1 < hlen and haystack[end + 1].isdigit())
+            )
         if before_ok and after_ok:
             return True
         start = idx + 1
 
 
+def _fold_python_inline_constants(command: str) -> list[str]:
+    """Fold constant string concatenations in `python -c` commands to defeat quote/concat laundering."""
+    folded: list[str] = []
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return folded
+    for idx, tok in enumerate(tokens):
+        if tok == "-c" and idx + 1 < len(tokens):
+            code = tokens[idx + 1]
+            try:
+                tree = ast.parse(code)
+            except SyntaxError:
+                continue
+
+            def _eval_const_str(node: ast.AST) -> str | None:
+                if isinstance(node, ast.Constant):
+                    if isinstance(node.value, str):
+                        return node.value
+                    if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+                        return str(node.value)
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                    left = _eval_const_str(node.left)
+                    right = _eval_const_str(node.right)
+                    if left is not None and right is not None:
+                        return left + right
+                if isinstance(node, ast.JoinedStr):
+                    parts: list[str] = []
+                    for v in node.values:
+                        if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                            parts.append(v.value)
+                        elif isinstance(v, ast.FormattedValue):
+                            ev = _eval_const_str(v.value)
+                            if ev is None:
+                                return None
+                            parts.append(ev)
+                        else:
+                            return None
+                    return "".join(parts)
+                return None
+
+            for node in ast.walk(tree):
+                val = _eval_const_str(node)
+                if val:
+                    folded.append(val)
+    return folded
+
+
+def _command_contains_figure(command: str, figure: str) -> bool:
+    """Return True if the command string itself already contains the literal figure (anti-laundering)."""
+    if not command:
+        return False
+    variants = _figure_variants(figure)
+    if any(_contains_figure_with_boundary(command, v) for v in variants):
+        return True
+    try:
+        unquoted_joined = " ".join(shlex.split(command))
+    except ValueError:
+        unquoted_joined = ""
+    if unquoted_joined and any(_contains_figure_with_boundary(unquoted_joined, v) for v in variants):
+        return True
+    for folded in _fold_python_inline_constants(command):
+        if any(_contains_figure_with_boundary(folded, v) for v in variants):
+            return True
+    return False
+
+
 def figure_in_evidence(figure: str, snapshot: TranscriptSnapshot) -> bool:
-    """Return True if any canonical representation of figure appears in tool evidence."""
+    """Return True if figure appears in genuine non-laundered tool output evidence."""
+    variants = _figure_variants(figure)
+    if snapshot.evidence_entries:
+        for entry in snapshot.evidence_entries:
+            if not any(_contains_figure_with_boundary(entry.output, v) for v in variants):
+                continue
+            if entry.command and _command_contains_figure(entry.command, figure):
+                continue
+            return True
+        return False
+
     haystack = snapshot.evidence_joined
     if not haystack and snapshot.evidence_blobs:
         haystack = "\n".join(snapshot.evidence_blobs)
     if not haystack:
         return False
-    return any(_contains_figure_with_boundary(haystack, variant) for variant in _figure_variants(figure))
+    return any(_contains_figure_with_boundary(haystack, variant) for variant in variants)
 
 
 def check_numeric_provenance(
@@ -820,8 +1138,9 @@ def check_numeric_provenance(
     *,
     cwd: str = "",
     allow_derived_figures: bool = False,
+    include_inline_code: bool | Literal["metrics"] = "metrics",
 ) -> ProvenanceResult:
-    """Verify newly added decimal figures in a governed doc exist in tool evidence."""
+    """Verify newly added empirical figures in a governed doc exist in non-laundered tool evidence."""
     if (
         not config.enabled_guards.numeric_provenance
         or config.provenance_mode == "off"
@@ -835,7 +1154,10 @@ def check_numeric_provenance(
             reason="",
         )
 
-    new_figures = extract_decimal_figures(intent.added_text)
+    new_figures = extract_empirical_figures(
+        intent.added_text,
+        include_inline_code=include_inline_code,
+    )
     if not new_figures:
         return ProvenanceResult(
             action="allow",
@@ -848,11 +1170,17 @@ def check_numeric_provenance(
     # Subtract figures already present in old_text or the existing file on disk.
     exempt_variants: set[str] = set()
     if intent.old_text:
-        for fig in extract_decimal_figures(intent.old_text):
+        for fig in extract_empirical_figures(
+            intent.old_text,
+            include_inline_code=include_inline_code,
+        ):
             exempt_variants.update(_figure_variants(fig))
     existing_disk = _read_existing_file(intent.target_path, cwd=cwd)
     if existing_disk:
-        for fig in extract_decimal_figures(existing_disk):
+        for fig in extract_empirical_figures(
+            existing_disk,
+            include_inline_code=include_inline_code,
+        ):
             exempt_variants.update(_figure_variants(fig))
 
     unverified: list[str] = []
@@ -875,9 +1203,9 @@ def check_numeric_provenance(
     extra = f" (+{len(unverified) - 8} more)" if len(unverified) > 8 else ""
     if config.provenance_mode == "strict":
         reason = (
-            f"Unverified decimal figure(s) in {intent.target_path}: {sample}{extra}. "
-            "Emit the exact number from a tool query/output in this session before writing "
-            "governed docs, or pass [allow-derived-figures] for derived calculations."
+            f"Unverified empirical figure(s) in {intent.target_path}: {sample}{extra}. "
+            "Emit the exact number from a non-echoing tool query/output in this session before "
+            "writing governed docs, or pass [allow-derived-figures] for derived calculations."
         )
         return ProvenanceResult(
             action="deny",
@@ -888,7 +1216,7 @@ def check_numeric_provenance(
         )
 
     reason = (
-        f"Advisory: decimal figure(s) not observed in scanned tool outputs for "
+        f"Advisory: empirical figure(s) not observed in non-laundered tool outputs for "
         f"{intent.target_path}: {sample}{extra}. Verify against primary tool output."
     )
     return ProvenanceResult(
