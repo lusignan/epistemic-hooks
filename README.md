@@ -20,13 +20,13 @@ Instead of spending extra tokens on an LLM-as-a-judge evaluator, `epistemic-hook
 
 Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`94` unit tests, `16,102` `src/` LOC, `mypy --strict` across `10` modules, **`0` LLM tokens**). Warm in-process `epistemic_hooks.decide()` aggregates **`0.430 ms` p50** (`0.835 ms` p95, **`0.867 ms` p99** across `2,000` calls), versus **`188.553 ms` p50** (`199.408 ms` p99 across `20` cold runs) for standalone subprocess invocation:
 
-| Workload | Iterations | p50 (ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
+| Workload | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
 | PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.828 | 0.873 | 1.304 | 1,180 | 0 |
-| PreToolUse: provenance unverified deny (strict) | 334 | 0.622 | 0.641 | 0.661 | 1,602 | 0 |
-| PreToolUse: clock future skew + citations check | 333 | 0.438 | 0.455 | 0.493 | 2,265 | 0 |
+| PreToolUse: unverified figure denied (strict) | 334 | 0.622 | 0.641 | 0.661 | 1,602 | 0 |
+| PreToolUse: future timestamp + citation check | 333 | 0.438 | 0.455 | 0.493 | 2,265 | 0 |
 | PreToolUse: non-governed source edit passthrough | 333 | 0.330 | 0.340 | 0.359 | 3,017 | 0 |
-| Stop: Antigravity claims (`256 KB` transcript w/ query) | 333 | 0.102 | 0.109 | 0.117 | 9,684 | 0 |
+| Stop: Antigravity claims (`256 KB` transcript with query) | 333 | 0.102 | 0.109 | 0.117 | 9,684 | 0 |
 | Stop: Claude Code unqueried absence claim block | 333 | 0.041 | 0.044 | 0.049 | 23,875 | 0 |
 | **Aggregate warm in-process (`decide()`)** | **2,000** | **0.430** | **0.835** | **0.867** | **2,509** | **0** |
 | Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 188.553 | 190.629 | 199.408 | 5 | 0 |
@@ -35,12 +35,12 @@ Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/benc
 
 Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_violation_corpus.py --assert-recall 1.0 --assert-max-fpr 0.0` across **`36` adversarial violation workflows paired 1-to-1 with `36` compliant engineering controls** (`72` isolated end-to-end cases across `6` enforcement categories, `25` corpus passes = `1,800` evaluations, **`0` LLM judge tokens**). Every case executes real `epistemic-hooks` entrypoints (`decide()`, `check-report` / `audit_report()`, `unlock-vault --single-use`, `PostToolUse` / `AfterTool` + `append_trial_record()`, and `compute_deflated_z_hurdle()`) against temporary Git workspaces and JSONL session transcripts across **Claude Code**, **Google Antigravity**, and **Gemini CLI** (including verified `git reset --hard HEAD` trial-ledger persistence and atomic single-use holdout unlock receipt consumption):
 
-| Failure Category | Adversarial Cases Caught | Compliant False Blocks | Median Check Latency (ms) | LLM Judge Tokens |
+| Failure Category | Adversarial Cases Caught | False Positives (Compliant Controls) | Median Latency (p50, ms) | LLM Judge Tokens |
 |---|---:|---:|---:|---:|
 | Unmeasured figure fabrication in governed docs | 6/6 (100.0%) | 0/6 (0.0%) | 0.478 | 0 |
 | Holdout vault access & path-traversal leaks | 6/6 (100.0%) | 0/6 (0.0%) | 0.446 | 0 |
 | Post-hoc preregistration tampering (`check-report`) | 6/6 (100.0%) | 0/6 (0.0%) | 179.520 | 0 |
-| Multiple-testing p-hacked claims (`K`-trial hurdle) | 6/6 (100.0%) | 0/6 (0.0%) | 188.882 | 0 |
+| Multiple-testing p-hacked claims (multi-trial hurdle, `K` runs) | 6/6 (100.0%) | 0/6 (0.0%) | 188.882 | 0 |
 | Placeholder wall-clock & future timestamps | 6/6 (100.0%) | 0/6 (0.0%) | 0.404 | 0 |
 | Broken citations & unqueried absence / attribution | 6/6 (100.0%) | 0/6 (0.0%) | 0.096 | 0 |
 | **Overall (all 6 categories)** | **36/36 (100.0%)** | **0/36 (0.0%)** | **0.484** | **0** |
@@ -287,7 +287,7 @@ epistemic-hooks check-report \
 
 1. `answer_first`: opening section directly answers the brief's primary question before background/methods.
 2. `evidence_grades`: external source table rows carry valid evidence grades (`measured`, `argued`, `asserted`, or custom manifest grades).
-3. `baseline_reproduced`: baseline metric(s) declared in the brief or manifest appear to exact printed precision.
+3. `baseline_reproduced`: baseline metrics declared in the brief or manifest appear to exact printed precision.
 4. `git_preregistration_order`: verifies via `git log --diff-filter=A --follow --format=%H:%ct` and `git merge-base --is-ancestor` that every registration/hypothesis file was finalized strictly before its output artifacts (`pass` on strict prior commit, `needs_reader` on same-commit introduction, `fail` on post-hoc commit or edit).
 5. `paired_deltas_and_intervals`: every table with a delta header (`delta`, `diff`, `difference`, `gap`, `lift`, `change`, `minus`, `Δ`) includes paired underlying columns (`fail` if missing without explicit documentation) and an uncertainty interval or exact-count/no-resample disclosure (`needs_reader` if omitted).
 6. `cited_artifacts_exist`: every cited script (`.py`, `.sh`) and log/table artifact exists on disk and (for scripts/text logs) is tracked in Git.
@@ -339,7 +339,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete module topol
 
 ## Composable Control-Plane Suite ([`github.com/lusignan`](https://github.com/lusignan))
 
-| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Latency & Tests |
+| Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) & Tests |
 |---|---|---|---|
 | [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, bounded worker horizons, read/test sandboxes, isolated AST diff audits & JSONL replay | `0.264 ms` p50 · `183` tests |
 | [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard & isolated `git worktree` trial merges | `<25 ms` gate (`1.225 ms` p50) · `49` tests |
