@@ -265,9 +265,17 @@ class TestScientificLoop(_VaultIsolatedCase):
             try:
                 sym.symlink_to(sd, target_is_directory=True)
             except OSError:
-                self.skipTest("Symlink creation requires elevated privileges on this platform")
-            with self.assertRaises(sl.LoopIntegrityError):
-                read_state(ws, env_var="EPISTEMIC_LOOP_DIR", subdir="loop", filename="loop_store.json", state_dir=sym)
+                if os.name == "posix":
+                    raise
+            else:
+                with self.assertRaises(sl.LoopIntegrityError):
+                    read_state(
+                        ws,
+                        env_var="EPISTEMIC_LOOP_DIR",
+                        subdir="loop",
+                        filename="loop_store.json",
+                        state_dir=sym,
+                    )
 
     def test_custom_configured_trial_ledger_and_missing_vault_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:
