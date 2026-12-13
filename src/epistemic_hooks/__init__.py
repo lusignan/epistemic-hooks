@@ -90,6 +90,15 @@ from .provenance import (
     extract_write_intents,
     figure_in_evidence,
 )
+from .scientific_loop import (
+    MAX_PROBE_SECONDS,
+    LoopIntegrityError,
+    finish_trial,
+    gate_registered_fit,
+    lock_case_spec,
+    open_case,
+    project_focus,
+)
 from .transcript import (
     NormalizedTurn,
     ToolEvidence,
@@ -102,7 +111,7 @@ from .transcript import (
     strip_thinking_blocks,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "ANTIGRAVITY_KEYS",
@@ -119,6 +128,7 @@ __all__ = [
     "EDIT_WRITE_TOOLS",
     "GEMINI_CLI_EVENTS",
     "INTEGER_PERCENT_RE",
+    "MAX_PROBE_SECONDS",
     "MULTIPLIER_FIGURE_RE",
     "READ_SEARCH_TOOLS",
     "SCORE_RATIO_RE",
@@ -136,6 +146,7 @@ __all__ = [
     "EnabledGuards",
     "EpistemicConfig",
     "HookDecision",
+    "LoopIntegrityError",
     "MarkdownSection",
     "MarkdownTable",
     "NormalizedTurn",
@@ -169,17 +180,22 @@ __all__ = [
     "extract_write_intents",
     "fail_open_response",
     "figure_in_evidence",
+    "finish_trial",
     "format_report_audit",
+    "gate_registered_fit",
     "glob_to_regex",
     "load_config",
     "load_toml_text",
+    "lock_case_spec",
     "matches_governed_doc",
     "matches_path_globs",
     "normalize_rel_path",
+    "open_case",
     "parse_iso_timestamp",
     "parse_markdown_sections",
     "parse_markdown_tables",
     "parse_toml_subset",
+    "project_focus",
     "read_transcript",
     "read_trial_count",
     "read_trial_records",

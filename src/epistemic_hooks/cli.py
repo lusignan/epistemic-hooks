@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -438,8 +438,80 @@ def _run_stdin_hook() -> int:
     return 0
 
 
+def _add_flags(p: Any, flags: Sequence[str]) -> Any:
+    for s in ("--cwd", "--state-dir", *flags):
+        if s.endswith("?"):
+            p.add_argument(s[:-1], action="store_true")
+        elif s.endswith((":f", ":f0")):
+            p.add_argument(s.split(":")[0], type=float, required=s.endswith(":f"), default=None)
+        else:
+            p.add_argument(s[:-1] if s.endswith("!") else s, required=s.endswith("!"), default="")
+    return p
+
+
+def _jarg(raw: str) -> Any:
+    return json.loads(Path(raw[1:]).read_text(encoding="utf-8") if raw.startswith("@") else raw)
+
+
+def _cli_json(a: Any, fn: Callable[[Path, str | None], Any], gate_key: str = "") -> int:
+    try:
+        root = Path(a.cwd).resolve() if a.cwd else Path.cwd()
+        if not root.is_dir():
+            raise ValueError(f"working directory not found: {a.cwd}")
+        out = fn(root, a.state_dir or None)
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, indent=2))
+    return 1 if gate_key and isinstance(out, dict) and not out.get(gate_key) else 0
+
+
+def _run_sub(prog: str, cmds: dict[str, tuple[tuple[str, ...], Callable[[Any, Path, str | None], Any]]], argv: list[str], gate: tuple[str, str] = ("", "")) -> int:
+    import argparse
+
+    p = argparse.ArgumentParser(prog=prog)
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name, (flags, _) in cmds.items():
+        _add_flags(sub.add_parser(name), flags)
+    a = p.parse_args(argv)
+    return _cli_json(a, lambda root, sd: cmds[a.cmd][1](a, root, sd), gate[1] if a.cmd == gate[0] else "")
+
+
+def _run_loop(argv: list[str]) -> int:
+    from . import scientific_loop as sl
+
+    return _run_sub("epistemic-hooks loop", {
+        "open": (("--case-id!", "--domain!", "--dataset!", "--split!", "--metric!", "--baseline!", "--slice!", "--loss:f", "--hurdle:f", "--fit-cmd!", "--probes-json", "--miss", "--decomposition", "--higher-is-better?", "--direction-json"), lambda a, r, sd: sl.open_case(r, a.case_id, domain=a.domain, dataset=a.dataset, split=a.split, metric=a.metric, baseline=a.baseline, slice=a.slice, loss=a.loss, hurdle=a.hurdle, fit_cmd=a.fit_cmd, probes=_jarg(a.probes_json) if a.probes_json else (), miss=a.miss, decomposition=a.decomposition, lower_is_better=not a.higher_is_better, direction=_jarg(a.direction_json) if a.direction_json else None, state_dir=sd)),
+        "lock-spec": (("--case-id!", "--mechanism!", "--direction-json", "--probe-id", "--observed-sign", "--contrast-value:f0", "--elapsed-seconds:f0", "--allow-deferred?"), lambda a, r, sd: sl.lock_case_spec(r, a.case_id, mechanism=a.mechanism, direction=_jarg(a.direction_json) if a.direction_json else None, probe_id=a.probe_id, observed_sign=a.observed_sign or 1, contrast_value=0.0 if a.contrast_value is None else a.contrast_value, elapsed_seconds=a.elapsed_seconds, allow_deferred=a.allow_deferred, state_dir=sd)),
+        "gate-fit": (("--case-id!", "--fit-cmd!", "--allow-deferred?"), lambda a, r, sd: sl.gate_registered_fit(r, a.case_id, a.fit_cmd, allow_deferred=a.allow_deferred, state_dir=sd)),
+        "finish": (("--case-id!", "--split!", "--metric!", "--loss:f", "--direction-json", "--notes", "--fit-cmd", "--z-stat:f0"), lambda a, r, sd: sl.finish_trial(r, a.case_id, split=a.split, metric=a.metric, loss=a.loss, direction=_jarg(a.direction_json) if a.direction_json else None, notes=a.notes, fit_cmd=a.fit_cmd, z_stat=a.z_stat, state_dir=sd)),
+    }, argv, ("gate-fit", "allowed"))
+
+
+def _run_harvest(argv: list[str]) -> int:
+    from . import harvester as hv
+
+    return _run_sub("epistemic-hooks harvest", {
+        "reserve": (("--harvest-id!", "--worker!", "--url", "--query", "--contrary?", "--ttl-seconds:f0"), lambda a, r, sd: hv.reserve(r, a.harvest_id, a.worker, url=a.url, query=a.query, contrary=a.contrary, ttl_seconds=300.0 if a.ttl_seconds is None else a.ttl_seconds, state_dir=sd)),
+        "release": (("--harvest-id!", "--worker!", "--url", "--query", "--key", "--force?"), lambda a, r, sd: hv.release(r, a.harvest_id, a.worker, url=a.url, query=a.query, key=a.key, force=a.force, state_dir=sd)),
+        "record": (("--harvest-id!", "--worker!", "--topic!", "--mechanism!", "--claim!", "--sign!", "--disconfirm", "--locator!", "--primary?", "--contrary?", "--passage", "--url"), lambda a, r, sd: hv.record(r, a.harvest_id, worker=a.worker, topic=a.topic, mechanism=a.mechanism, claim=a.claim, sign=a.sign, disconfirm=a.disconfirm, locator=a.locator, primary=a.primary, contrary=a.contrary, passage=a.passage, url=a.url, state_dir=sd)),
+        "annotate": (("--harvest-id!", "--record-id!", "--worker!", "--note!", "--disconfirm", "--status"), lambda a, r, sd: hv.annotate(r, a.harvest_id, a.record_id, worker=a.worker, note=a.note, disconfirm=a.disconfirm, status=a.status, state_dir=sd)),
+        "close-wave": (("--harvest-id!", "--no-require-contrary?"), lambda a, r, sd: hv.close_wave(r, a.harvest_id, require_contrary=not a.no_require_contrary, state_dir=sd)),
+        "batch": (("--harvest-id!", "--ops-json!"), lambda a, r, sd: hv.batch(r, a.harvest_id, _jarg(a.ops_json), state_dir=sd)),
+    }, argv, ("close-wave", "closed"))
+
+
+def _run_focus(argv: list[str]) -> int:
+    import argparse
+
+    from .scientific_loop import project_focus
+
+    a = _add_flags(argparse.ArgumentParser(prog="epistemic-hooks focus"), ("--session-id!", "--scope!", "--case-id", "--harvest-id", "--harvest-state-dir", "--candidates-json")).parse_args(argv)
+    return _cli_json(a, lambda r, sd: project_focus(r, a.session_id, a.scope, case_id=a.case_id or None, candidate_directions=_jarg(a.candidates_json) if a.candidates_json else None, harvest_id=a.harvest_id or None, harvest_state_dir=a.harvest_state_dir or None, state_dir=sd))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Primary CLI entrypoint supporting stdin hooks, --explain, check-report, record-trial, and unlock-vault."""
+    """Primary CLI entrypoint supporting stdin hooks, --explain, check-report, record-trial, unlock-vault, loop, harvest, and focus."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     if args_list and args_list[0] == "check-report":
@@ -450,6 +522,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args_list and args_list[0] == "unlock-vault":
         return _run_unlock_vault(args_list[1:])
+
+    if args_list and args_list[0] in ("loop", "harvest", "focus"):
+        return {"loop": _run_loop, "harvest": _run_harvest, "focus": _run_focus}[args_list[0]](args_list[1:])
 
     if "--explain" in args_list:
         return _run_explain(args_list)
@@ -462,6 +537,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "  epistemic-hooks check-report [options]  Validate Git-preregistered experiment report\n"
             "  epistemic-hooks record-trial [options]  Append a monotonic trial entry to the trial ledger\n"
             "  epistemic-hooks unlock-vault [options]  Write an atomic holdout-vault unlock receipt\n"
+            "  epistemic-hooks loop <cmd> [options]    Run epistemic case preregistration and fit-gate loop (open|lock-spec|gate-fit|finish)\n"
+            "  epistemic-hooks harvest <cmd> [options] Run deduplicated primary-source harvester\n"
+            "  epistemic-hooks focus [options]         Emit deduplicated active cases, probes, nulls, and priors\n"
         )
         return 0
 

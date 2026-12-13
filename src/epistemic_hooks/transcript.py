@@ -83,6 +83,7 @@ _WRITE_TARGET_ARG_KEYS: tuple[str, ...] = ("file_path", "Path", "TargetFile", "p
 _CACHE_MAX_ENTRIES = 8
 _CacheKey = tuple[str, int, int, int, int, int, int]
 _SNAPSHOT_CACHE: OrderedDict[_CacheKey, TranscriptSnapshot] = OrderedDict()
+_CACHE_CLEAR_HOOKS: list[Callable[[], None]] = []
 
 
 @dataclass(frozen=True)
@@ -175,9 +176,17 @@ class TranscriptSnapshot:
         )
 
 
+def register_transcript_cache_clear_hook(hook: Callable[[], None]) -> None:
+    """Register a callback invoked whenever clear_transcript_cache() runs."""
+    if hook not in _CACHE_CLEAR_HOOKS:
+        _CACHE_CLEAR_HOOKS.append(hook)
+
+
 def clear_transcript_cache() -> None:
     """Clear the 8-entry in-process transcript snapshot cache."""
     _SNAPSHOT_CACHE.clear()
+    for hook in _CACHE_CLEAR_HOOKS:
+        hook()
 
 
 def strip_thinking_blocks(text: str) -> str:
