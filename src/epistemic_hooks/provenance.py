@@ -1111,24 +1111,43 @@ def _command_contains_figure(command: str, figure: str) -> bool:
     return False
 
 
+def _evidence_records(
+    snapshot: TranscriptSnapshot,
+    *,
+    figure: str | None = None,
+) -> list[tuple[str, str]]:
+    """Collect non-laundered (command, output) records from a transcript snapshot."""
+    from ._lineage_slots import is_untrusted_inline_command
+
+    if snapshot.evidence_entries:
+        records: list[tuple[str, str]] = []
+        for entry in snapshot.evidence_entries:
+            if entry.command and is_untrusted_inline_command(entry.command):
+                continue
+            if figure is not None and entry.command and _command_contains_figure(entry.command, figure):
+                continue
+            records.append((entry.command, entry.output))
+        return records
+    if snapshot.evidence_blobs:
+        return [("", blob) for blob in snapshot.evidence_blobs]
+    return [("", snapshot.evidence_joined)] if snapshot.evidence_joined else []
+
+
 def figure_in_evidence(figure: str, snapshot: TranscriptSnapshot) -> bool:
     """Return True if figure appears in genuine non-laundered tool output evidence."""
-    variants = _figure_variants(figure)
-    if snapshot.evidence_entries:
-        for entry in snapshot.evidence_entries:
-            if not any(_contains_figure_with_boundary(entry.output, v) for v in variants):
-                continue
-            if entry.command and _command_contains_figure(entry.command, figure):
-                continue
-            return True
-        return False
+    from .value_lineage import ScopedValueLineage
 
-    haystack = snapshot.evidence_joined
-    if not haystack and snapshot.evidence_blobs:
-        haystack = "\n".join(snapshot.evidence_blobs)
-    if not haystack:
+    records = _evidence_records(snapshot, figure=figure)
+    if not records:
         return False
-    return any(_contains_figure_with_boundary(haystack, variant) for variant in variants)
+    if ScopedValueLineage(records).check_figure(figure).verified:
+        return True
+    variants = _figure_variants(figure)
+    return any(
+        _contains_figure_with_boundary(output, variant)
+        for _, output in records
+        for variant in variants
+    )
 
 
 def check_numeric_provenance(
@@ -1183,12 +1202,38 @@ def check_numeric_provenance(
         ):
             exempt_variants.update(_figure_variants(fig))
 
+    to_check = [
+        fig for fig in new_figures if not any(v in exempt_variants for v in _figure_variants(fig))
+    ]
     unverified: list[str] = []
-    for fig in new_figures:
-        if any(v in exempt_variants for v in _figure_variants(fig)):
-            continue
-        if not figure_in_evidence(fig, snapshot):
-            unverified.append(fig)
+    if to_check:
+        from .value_lineage import ScopedValueLineage
+
+        base_records = _evidence_records(snapshot)
+        if not base_records:
+            unverified.extend(to_check)
+        else:
+            report = ScopedValueLineage(base_records).verify_report(
+                intent.added_text,
+                figures=to_check,
+            )
+            for fig, verdict in zip(to_check, report.verdicts):
+                if not verdict.verified:
+                    unverified.append(fig)
+                    continue
+                if snapshot.evidence_entries and any(
+                    entry.command and _command_contains_figure(entry.command, fig)
+                    for entry in snapshot.evidence_entries
+                ):
+                    scoped = _evidence_records(snapshot, figure=fig)
+                    if (
+                        not scoped
+                        or not ScopedValueLineage(scoped)
+                        .verify_report(intent.added_text, figures=(fig,))
+                        .verdicts[0]
+                        .verified
+                    ):
+                        unverified.append(fig)
 
     if not unverified:
         return ProvenanceResult(

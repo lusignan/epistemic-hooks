@@ -1,4 +1,4 @@
-"""Multi-harness wire protocol adapter for Google Antigravity, Claude Code, and Gemini CLI."""
+"""Multi-harness wire protocol adapter for Claude Code, Google Antigravity, and Gemini CLI."""
 from __future__ import annotations
 
 import ast
@@ -283,7 +283,7 @@ class HookDecision:
 
 
 def detect_harness(payload: Mapping[str, Any], override: str = "auto") -> str:
-    """Classify a hook payload as 'antigravity', 'claude-code', or 'gemini-cli' in O(1)."""
+    """Classify a hook payload as 'claude-code', 'antigravity', or 'gemini-cli' in O(1)."""
     if override in ("antigravity", "claude-code", "gemini-cli"):
         return override
     raw_event = payload.get("hook_event_name") or payload.get("event")
