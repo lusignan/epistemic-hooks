@@ -133,7 +133,12 @@ def _summarize(label: str, samples_ms: list[float], count: int) -> dict[str, Any
     }
 
 
-def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> list[dict[str, Any]]:
+def run_benchmarks(
+    warm_iterations: int = 2000,
+    cold_iterations: int = 20,
+    *,
+    python_bin: str | None = None,
+) -> list[dict[str, Any]]:
     """Run 6 warm in-process workloads (2,000 total calls) plus cold hook subprocess invocations."""
     clear_transcript_cache()
     now_dt = dt.datetime(2026, 11, 29, 12, 0, 0, tzinfo=dt.timezone.utc)
@@ -297,8 +302,8 @@ def run_benchmarks(warm_iterations: int = 2000, cold_iterations: int = 20) -> li
             )
         )
 
-        # Cold subprocess runs via /usr/bin/python3 (or sys.executable on Windows)
-        py_bin = "/usr/bin/python3" if Path("/usr/bin/python3").is_file() else sys.executable
+        # Cold subprocess runs via requested interpreter (default: active sys.executable)
+        py_bin = python_bin or sys.executable
         sub_payload = json.dumps(workloads[0][1])
         clean_env = {
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -353,6 +358,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--warm-iterations", type=int, default=2000, help="Total warm decide() iterations.")
     parser.add_argument("--cold-iterations", type=int, default=20, help="Cold hook subprocess runs.")
     parser.add_argument(
+        "--python-bin",
+        type=str,
+        default=None,
+        help="Python executable for cold hook subprocess runs (default: active sys.executable).",
+    )
+    parser.add_argument(
         "--assert-p50-ms",
         type=float,
         default=None,
@@ -369,6 +380,7 @@ def main(argv: list[str] | None = None) -> int:
     results = run_benchmarks(
         warm_iterations=args.warm_iterations,
         cold_iterations=args.cold_iterations,
+        python_bin=args.python_bin,
     )
     print(f"Environment: Python {platform.python_version()} on {platform.system()} {platform.machine()}")
     print()
