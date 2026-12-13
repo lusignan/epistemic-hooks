@@ -216,6 +216,14 @@ def _run_check_report(argv: list[str]) -> int:
         action="store_true",
         help="Treat any needs_reader check verdict as an audit failure (exit 1).",
     )
+    parser.add_argument(
+        "--pre-commit",
+        action="store_true",
+        help=(
+            "Pass git_preregistration_order and cited_artifacts_exist when every registration/hypothesis "
+            "file is already committed cleanly in HEAD while output logs and report await commit."
+        ),
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     args = parser.parse_args(argv)
 
@@ -263,6 +271,7 @@ def _run_check_report(argv: list[str]) -> int:
         manifest_path=manifest_path,
         config=loaded_cfg,
         strict_reader=True if args.strict_reader else None,
+        pre_commit=bool(args.pre_commit),
     )
     if args.as_json:
         print(json.dumps(audit.to_dict(), indent=2))
@@ -466,7 +475,12 @@ def _cli_json(a: Any, fn: Callable[[Path, str | None], Any], gate_key: str = "")
     return 1 if gate_key and isinstance(out, dict) and not out.get(gate_key) else 0
 
 
-def _run_sub(prog: str, cmds: dict[str, tuple[tuple[str, ...], Callable[[Any, Path, str | None], Any]]], argv: list[str], gate: tuple[str, str] = ("", "")) -> int:
+def _run_sub(
+    prog: str,
+    cmds: dict[str, tuple[tuple[str, ...], Callable[[Any, Path, str | None], Any]]],
+    argv: list[str],
+    gate: tuple[str, str] | dict[str, str] = ("", ""),
+) -> int:
     import argparse
 
     p = argparse.ArgumentParser(prog=prog)
@@ -474,7 +488,12 @@ def _run_sub(prog: str, cmds: dict[str, tuple[tuple[str, ...], Callable[[Any, Pa
     for name, (flags, _) in cmds.items():
         _add_flags(sub.add_parser(name), flags)
     a = p.parse_args(argv)
-    return _cli_json(a, lambda root, sd: cmds[a.cmd][1](a, root, sd), gate[1] if a.cmd == gate[0] else "")
+    gate_key = (
+        gate.get(a.cmd, "")
+        if isinstance(gate, dict)
+        else (gate[1] if a.cmd == gate[0] else "")
+    )
+    return _cli_json(a, lambda root, sd: cmds[a.cmd][1](a, root, sd), gate_key)
 
 
 def _run_loop(argv: list[str]) -> int:
@@ -491,14 +510,31 @@ def _run_loop(argv: list[str]) -> int:
 def _run_harvest(argv: list[str]) -> int:
     from . import harvester as hv
 
+    def _check_title(a: Any, _r: Path, _sd: str | None) -> dict[str, Any]:
+        text = str(a.extracted_text or "")
+        if a.extracted_file:
+            p = Path(a.extracted_file)
+            if not p.is_file():
+                raise ValueError(f"extracted file not found: {a.extracted_file}")
+            text = p.read_text(encoding="utf-8", errors="replace")
+        elif not text:
+            raise ValueError("Either --extracted-text or --extracted-file is required")
+        return hv.verify_title_match(
+            a.expected_title,
+            text,
+            0.50 if a.min_similarity is None else a.min_similarity,
+        )
+
     return _run_sub("epistemic-hooks harvest", {
         "reserve": (("--harvest-id!", "--worker!", "--url", "--query", "--contrary?", "--ttl-seconds:f0"), lambda a, r, sd: hv.reserve(r, a.harvest_id, a.worker, url=a.url, query=a.query, contrary=a.contrary, ttl_seconds=300.0 if a.ttl_seconds is None else a.ttl_seconds, state_dir=sd)),
         "release": (("--harvest-id!", "--worker!", "--url", "--query", "--key", "--force?"), lambda a, r, sd: hv.release(r, a.harvest_id, a.worker, url=a.url, query=a.query, key=a.key, force=a.force, state_dir=sd)),
-        "record": (("--harvest-id!", "--worker!", "--topic!", "--mechanism!", "--claim!", "--sign!", "--disconfirm", "--locator!", "--primary?", "--contrary?", "--passage", "--url"), lambda a, r, sd: hv.record(r, a.harvest_id, worker=a.worker, topic=a.topic, mechanism=a.mechanism, claim=a.claim, sign=a.sign, disconfirm=a.disconfirm, locator=a.locator, primary=a.primary, contrary=a.contrary, passage=a.passage, url=a.url, state_dir=sd)),
+        "record": (("--harvest-id!", "--worker!", "--topic!", "--mechanism!", "--claim!", "--sign!", "--disconfirm", "--locator!", "--primary?", "--contrary?", "--passage", "--url", "--abstract-verified?", "--paywalled?", "--doi", "--pmid", "--database-source"), lambda a, r, sd: hv.record(r, a.harvest_id, worker=a.worker, topic=a.topic, mechanism=a.mechanism, claim=a.claim, sign=a.sign, disconfirm=a.disconfirm, locator=a.locator, primary=a.primary, contrary=a.contrary, passage=a.passage, url=a.url, abstract_verified=a.abstract_verified, paywalled=True if a.paywalled else None, doi=a.doi, pmid=a.pmid, database_source=a.database_source, state_dir=sd)),
         "annotate": (("--harvest-id!", "--record-id!", "--worker!", "--note!", "--disconfirm", "--status"), lambda a, r, sd: hv.annotate(r, a.harvest_id, a.record_id, worker=a.worker, note=a.note, disconfirm=a.disconfirm, status=a.status, state_dir=sd)),
         "close-wave": (("--harvest-id!", "--no-require-contrary?"), lambda a, r, sd: hv.close_wave(r, a.harvest_id, require_contrary=not a.no_require_contrary, state_dir=sd)),
         "batch": (("--harvest-id!", "--ops-json!"), lambda a, r, sd: hv.batch(r, a.harvest_id, _jarg(a.ops_json), state_dir=sd)),
-    }, argv, ("close-wave", "closed"))
+        "check-title": (("--expected-title!", "--extracted-text", "--extracted-file", "--min-similarity:f0"), _check_title),
+        "export": (("--harvest-id!", "--provenance-tier", "--out"), lambda a, r, sd: hv.export(r, a.harvest_id, provenance_tier=a.provenance_tier, out_path=a.out or None, state_dir=sd)),
+    }, argv, {"close-wave": "closed", "check-title": "matched"})
 
 
 def _run_focus(argv: list[str]) -> int:
@@ -538,7 +574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "  epistemic-hooks record-trial [options]  Append a monotonic trial entry to the trial ledger\n"
             "  epistemic-hooks unlock-vault [options]  Write an atomic holdout-vault unlock receipt\n"
             "  epistemic-hooks loop <cmd> [options]    Run epistemic case preregistration and fit-gate loop (open|lock-spec|gate-fit|finish)\n"
-            "  epistemic-hooks harvest <cmd> [options] Run deduplicated primary-source harvester\n"
+            "  epistemic-hooks harvest <cmd> [options] Run deduplicated primary-source harvester (reserve|release|record|annotate|close-wave|batch|check-title|export)\n"
             "  epistemic-hooks focus [options]         Emit deduplicated active cases, probes, nulls, and priors\n"
         )
         return 0

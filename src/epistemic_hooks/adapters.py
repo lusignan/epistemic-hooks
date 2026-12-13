@@ -6164,6 +6164,472 @@ def _extract_post_tool_z_stat(payload: Mapping[str, Any]) -> float | None:
     return max(found) if found else None
 
 
+_DRY_RUN_LONG_FLAGS: frozenset[str] = frozenset(
+    {"--dry-run", "--list", "--help", "--version", "--check", "--explain"}
+)
+_DRY_RUN_VALUE_OPTION_FLAGS: frozenset[str] = frozenset(
+    {
+        "-m",
+        "-o",
+        "--notes",
+        "--tag",
+        "--label",
+        "--run-label",
+        "--out",
+        "--output",
+        "--name",
+        "--desc",
+        "--description",
+        "--msg",
+        "--message",
+        "--comment",
+    }
+)
+_DRY_RUN_BOOL_TRUE: frozenset[str] = frozenset({"true", "1", "yes"})
+_DRY_RUN_OPAQUE_CMDS: frozenset[str] = frozenset(
+    {"eval", "xargs", "source", ".", "echo", "printf"}
+)
+_DRY_RUN_OPAQUE_PY_MODS: frozenset[str] = frozenset(
+    {"code", "runpy", "timeit", "pdb", "cprofile", "profile", "trace"}
+)
+_DRY_RUN_SCRIPT_INTERPRETERS: frozenset[str] = frozenset(
+    {"node", "perl", "ruby", "php", "lua"}
+)
+_DRY_RUN_SHELL_REDIR_OPS: frozenset[str] = frozenset(
+    {"<", ">", ">>", "<<", "<<<", "<>", ">|", "1>", "1>>", "2>", "2>>", "&>", "&>>"}
+)
+_DRY_RUN_SHELL_REDIR_RE = re.compile(r"^\d*[<>]{1,3}&?(?:\d+|-)?$")
+_DRY_RUN_SHELL_FD_DUP_RE = re.compile(r"^\d*[<>]&(?:\d+|-)$")
+_DRY_RUN_PY_SHORT_C_RE = re.compile(r"^-[bBdEiIOqPsSuvVxRt]*c")
+_DRY_RUN_PY_SHORT_M_RE = re.compile(r"^-[bBdEiIOqPsSuvVxRt]*m")
+_DRY_RUN_MAX_DEPTH: int = 4
+
+
+def _normalize_cmd_base(tok: str) -> str:
+    base = Path(tok).name.lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
+def _is_python_interpreter_name(cmd_base: str) -> bool:
+    return (
+        cmd_base in ("python", "python2", "pypy", "pypy3")
+        or cmd_base.startswith("python3")
+    )
+
+
+def _segment_has_shell_substitution_or_heredoc(seg: str) -> bool:
+    """Return True if seg contains active $(...), backtick, process substitution, or heredoc."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if ch == "`":
+            return True
+        if ch == "$" and i + 1 < n and seg[i + 1] == "(":
+            return True
+        if not in_double:
+            if ch in ("<", ">") and i + 1 < n and seg[i + 1] == "(":
+                return True
+            if ch == "<" and i + 1 < n and seg[i + 1] == "<":
+                return True
+        i += 1
+    return False
+
+
+def _unwrap_balanced_shell_group(seg: str) -> tuple[bool, str]:
+    """Unwrap a single outer (...) or {...} group only when nothing trails its closing delimiter."""
+    if not seg or seg[0] not in ("(", "{"):
+        return False, seg
+    open_ch = seg[0]
+    close_ch = ")" if open_ch == "(" else "}"
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_double:
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    if i == n - 1:
+                        return True, seg[1:-1].strip()
+                    return True, ""
+        i += 1
+    return True, ""
+
+
+def _strip_unquoted_shell_comment(seg: str) -> str:
+    """Strip an unquoted POSIX shell comment starting at a word-boundary '#'."""
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if (
+            not in_double
+            and ch == "#"
+            and (i == 0 or seg[i - 1].isspace() or seg[i - 1] in ";|&(")
+        ):
+            return seg[:i].rstrip()
+        i += 1
+    return seg
+
+
+def _split_shell_bg_segments(clause: str) -> list[str]:
+    """Split a shell clause on top-level unquoted background '&' (excluding &&, &>, >&, <&)."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    i = 0
+    n = len(clause)
+    while i < n:
+        ch = clause[i]
+        if in_single:
+            cur.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            cur.append(ch)
+            cur.append(clause[i + 1])
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            cur.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            cur.append(ch)
+            i += 1
+            continue
+        if not in_double:
+            if ch == "(":
+                paren_depth += 1
+            elif ch == ")" and paren_depth > 0:
+                paren_depth -= 1
+            elif (
+                paren_depth == 0
+                and ch == "&"
+                and (i == 0 or clause[i - 1] not in ("<", ">", "&"))
+                and (i + 1 >= n or clause[i + 1] not in (">", "&"))
+            ):
+                piece = "".join(cur).strip()
+                if piece:
+                    parts.append(piece)
+                cur = []
+                i += 1
+                continue
+        cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _has_opaque_env_split_string(tokens: Sequence[str]) -> bool:
+    """Return True if leading wrapper tokens invoke `env -S` / `env --split-string`."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tok):
+            idx += 1
+            continue
+        base = _normalize_cmd_base(tok)
+        if base == "env":
+            j = idx + 1
+            while j < n and tokens[j].startswith("-"):
+                flag = tokens[j]
+                if flag == "--":
+                    break
+                if flag == "--split-string" or flag.startswith("--split-string="):
+                    return True
+                if not flag.startswith("--") and "S" in flag[1:]:
+                    return True
+                if flag in ("-C", "--chdir", "-u") and j + 1 < n:
+                    j += 2
+                    continue
+                j += 1
+            return False
+        if base in _SHELL_WRAPPER_CMDS:
+            idx += 1
+            continue
+        break
+    return False
+
+
+def _tokens_have_dry_run_flag(args: Sequence[str]) -> bool:
+    """Return True if pre-'--' option tokens carry a genuine dry-run or inspection flag."""
+    idx = 0
+    n = len(args)
+    while idx < n:
+        tok = args[idx]
+        if tok == "--":
+            return False
+        if tok in _DRY_RUN_SHELL_REDIR_OPS or _DRY_RUN_SHELL_REDIR_RE.match(tok) is not None:
+            idx += 1 if _DRY_RUN_SHELL_FD_DUP_RE.match(tok) is not None else 2
+            continue
+        if tok == "-h":
+            return True
+        low = tok.lower()
+        if low in _DRY_RUN_VALUE_OPTION_FLAGS:
+            idx += 2
+            continue
+        if low in _DRY_RUN_LONG_FLAGS:
+            return True
+        if low.startswith("--dry-run=") and low.split("=", 1)[1].strip() in _DRY_RUN_BOOL_TRUE:
+            return True
+        if low == "--stage=dry-run":
+            return True
+        if low == "--stage":
+            if idx + 1 < n and args[idx + 1].strip().lower() == "dry-run":
+                return True
+            idx += 2
+            continue
+        idx += 1
+    return False
+
+
+def _segment_has_dry_run_flag(
+    seg: str,
+    eval_patterns: Sequence[re.Pattern[str]] | None = None,
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Return True if a single shell command segment carries a genuine pre-'--' dry-run/inspection flag."""
+    if _depth > _DRY_RUN_MAX_DEPTH:
+        return False
+    stripped = _strip_unquoted_shell_comment(seg).strip()
+    if not stripped:
+        return False
+    if _segment_has_shell_substitution_or_heredoc(stripped):
+        return False
+    is_group, inner_group = _unwrap_balanced_shell_group(stripped)
+    if is_group:
+        if not inner_group:
+            return False
+        if eval_patterns is not None:
+            return _is_dry_run_eval_command(inner_group, eval_patterns, _depth=_depth + 1)
+        return _segment_has_dry_run_flag(inner_group, None, _depth=_depth + 1)
+
+    tokens = _split_shell_tokens(stripped)
+    if _has_opaque_env_split_string(tokens):
+        return False
+    core, _ = _strip_shell_wrappers(tokens)
+    if not core or core[0].startswith(("(", "{")):
+        return False
+
+    cmd_base = _normalize_cmd_base(core[0])
+    if cmd_base in _DRY_RUN_OPAQUE_CMDS:
+        return False
+
+    if cmd_base in _SHELL_INTERPRETERS:
+        has_c = False
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-o", "+o", "--rcfile", "--init-file"):
+                idx += 2
+                continue
+            if tok.startswith("--"):
+                if tok == "--command":
+                    has_c = True
+                idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                flags = tok[1:]
+                if "c" in flags:
+                    has_c = True
+                if "s" in flags:
+                    return False
+                if flags.endswith("o"):
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if tok.startswith("+"):
+                idx += 1
+                continue
+            break
+        if idx >= n:
+            return False
+        target = core[idx]
+        if has_c:
+            if eval_patterns is not None:
+                return _is_dry_run_eval_command(target, eval_patterns, _depth=_depth + 1)
+            return _segment_has_dry_run_flag(target, None, _depth=_depth + 1)
+        if target == "-":
+            return False
+        if eval_patterns is not None and not any(
+            rx.search(target) or rx.search(" ".join(core[: idx + 1]))
+            for rx in eval_patterns
+        ):
+            return False
+        return _tokens_have_dry_run_flag(core[idx + 1 :])
+
+    if _is_python_interpreter_name(cmd_base):
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok in ("--", "-"):
+                return False
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                idx += 2
+                continue
+            if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                idx += 1
+                continue
+            if _DRY_RUN_PY_SHORT_C_RE.match(tok) is not None:
+                return False
+            if _DRY_RUN_PY_SHORT_M_RE.match(tok) is not None:
+                m_pos = tok.index("m")
+                if m_pos + 1 < len(tok):
+                    mod = tok[m_pos + 1 :]
+                    mod_args = core[idx + 1 :]
+                else:
+                    if idx + 1 >= n:
+                        return False
+                    mod = core[idx + 1]
+                    mod_args = core[idx + 2 :]
+                if mod.lower() in _DRY_RUN_OPAQUE_PY_MODS:
+                    return False
+                return _tokens_have_dry_run_flag(mod_args)
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return _tokens_have_dry_run_flag(core[idx + 1 :])
+        return False
+
+    if cmd_base in _DRY_RUN_SCRIPT_INTERPRETERS:
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok in ("--", "-"):
+                return False
+            if tok in ("-e", "-E", "-p", "--eval", "--print") or tok.startswith(("--eval=", "-e")):
+                return False
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return _tokens_have_dry_run_flag(core[idx + 1 :])
+        return False
+
+    return _tokens_have_dry_run_flag(core[1:])
+
+
+def _is_dry_run_eval_command(
+    cmd: str,
+    eval_patterns: Sequence[re.Pattern[str]],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Return True when every eval-matching shell segment is a dry-run or inspection invocation."""
+    if _depth > _DRY_RUN_MAX_DEPTH:
+        return False
+    segments: list[str] = []
+    for raw_clause in _split_shell_clauses(cmd):
+        stripped_clause = _strip_unquoted_shell_comment(raw_clause).strip()
+        if not stripped_clause:
+            continue
+        for clause in _split_shell_bg_segments(stripped_clause):
+            pipe_parts = [part.strip() for part in _split_shell_pipes(clause) if part.strip()]
+            for p_idx, part in enumerate(pipe_parts):
+                if any(rx.search(part) for rx in eval_patterns):
+                    for downstream in pipe_parts[p_idx + 1 :]:
+                        d_core, _ = _strip_shell_wrappers(_split_shell_tokens(downstream))
+                        if d_core:
+                            d_base = _normalize_cmd_base(d_core[0])
+                            if (
+                                d_base in _SHELL_INTERPRETERS
+                                or d_base in ("eval", "xargs", "source", ".")
+                                or _is_python_interpreter_name(d_base)
+                            ):
+                                return False
+                segments.append(part)
+    if not segments:
+        return False
+    matched_segments = [
+        seg for seg in segments if any(rx.search(seg) for rx in eval_patterns)
+    ]
+    if matched_segments:
+        return all(
+            _segment_has_dry_run_flag(seg, eval_patterns, _depth=_depth)
+            for seg in matched_segments
+        )
+    if len(segments) > 1:
+        return False
+    return _segment_has_dry_run_flag(segments[0], eval_patterns, _depth=_depth)
+
+
 def _evaluate_post_tool_use(
     *,
     payload: Mapping[str, Any],
@@ -6181,32 +6647,35 @@ def _evaluate_post_tool_use(
         if tool_name in SHELL_COMMAND_TOOLS or short_name in SHELL_COMMAND_TOOLS:
             cmd = _first_str(tool_args, ("command", "CommandLine", "cmd"))
             if cmd and any(rx.search(cmd) for rx in conf.eval_command_patterns):
-                ledger_raw = conf.trial_ledger_path.strip()
-                if ledger_raw:
-                    raw_path = Path(ledger_raw)
-                    shared_root = resolve_shared_state_root(cwd) if cwd else None
-                    ledger_p: Path | None = (
-                        raw_path
-                        if raw_path.is_absolute()
-                        else (shared_root / raw_path if shared_root is not None else None)
-                    )
-                    if ledger_p is not None:
-                        from .prereg import append_trial_record
+                if _is_dry_run_eval_command(cmd, conf.eval_command_patterns):
+                    reason = "Skipped trial recording for dry-run or inspection command."
+                else:
+                    ledger_raw = conf.trial_ledger_path.strip()
+                    if ledger_raw:
+                        raw_path = Path(ledger_raw)
+                        shared_root = resolve_shared_state_root(cwd) if cwd else None
+                        ledger_p: Path | None = (
+                            raw_path
+                            if raw_path.is_absolute()
+                            else (shared_root / raw_path if shared_root is not None else None)
+                        )
+                        if ledger_p is not None:
+                            from .prereg import append_trial_record
 
-                        scan_ws = Path(cwd) if cwd else shared_root
-                        observed_z = _extract_post_tool_z_stat(payload)
-                        try:
-                            row = append_trial_record(
-                                ledger_p,
-                                cmd=cmd,
-                                z_stat=observed_z,
-                                workspace_root=scan_ws,
-                                now=now,
-                            )
-                            recorded_rule_ids = ("trials.recorded",)
-                            reason = f"Recorded monotonic trial K={row['trial_index']}."
-                        except OSError:
-                            pass
+                            scan_ws = Path(cwd) if cwd else shared_root
+                            observed_z = _extract_post_tool_z_stat(payload)
+                            try:
+                                row = append_trial_record(
+                                    ledger_p,
+                                    cmd=cmd,
+                                    z_stat=observed_z,
+                                    workspace_root=scan_ws,
+                                    now=now,
+                                )
+                                recorded_rule_ids = ("trials.recorded",)
+                                reason = f"Recorded monotonic trial K={row['trial_index']}."
+                            except OSError:
+                                pass
     return HookDecision(
         harness=harness,
         event=event,

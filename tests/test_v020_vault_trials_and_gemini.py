@@ -122,7 +122,7 @@ def _base_report(extra: str = "") -> str:
 
 class TestV020GeminiAdapterAndPathCanonicalization(unittest.TestCase):
     def test_version_and_constants(self) -> None:
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         self.assertEqual(
             GEMINI_CLI_EVENTS,
             frozenset({"BeforeTool", "AfterTool", "BeforeToolSelection"}),

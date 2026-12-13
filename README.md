@@ -2,7 +2,7 @@
   <a href="#readme"><img alt="epistemic-hooks" src="assets/logo.svg" height="96"></a>
 </p>
 
-Coding and research agents often invent rounded metrics in status docs, peek at holdout validation splits during tuning, run uncounted trials until noise clears a fixed bar, or claim data is missing without running a query. **`epistemic-hooks`** (`v0.3.0`) is a zero-dependency Python 3.9+ stdlib `PreToolUse` / `PostToolUse` / `Stop` / `SubagentStop` (`BeforeTool` / `AfterTool`) control plane. It enforces holdout-directory locks, entity- and metric-scoped numeric lineage, session stdout citation checks, multi-trial significance hurdles, a single-repo preregistered scientific loop, a deduplicated primary-source harvester, and 15-check Git evaluation ancestry audits at **`0.433 ms` warm p50** and **`0` Large Language Model (LLM) tokens**.
+Coding and research agents often invent rounded metrics in status docs, peek at holdout validation splits during tuning, run uncounted trials until noise clears a fixed bar, or claim data is missing without running a query. **`epistemic-hooks`** (`v0.3.1`) is a zero-dependency Python 3.9+ stdlib `PreToolUse` / `PostToolUse` / `Stop` / `SubagentStop` (`BeforeTool` / `AfterTool`) control plane. It enforces holdout-directory locks, entity- and metric-scoped numeric lineage, session stdout citation checks, multi-trial significance hurdles, a single-repo preregistered scientific loop, a deduplicated primary-source harvester with PDF title guards, and 15-check Git evaluation ancestry audits at **`0.594 ms` warm p50** and **`0` Large Language Model (LLM) tokens**.
 
 <p align="left">
   <a href="https://github.com/lusignan/epistemic-hooks/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lusignan/epistemic-hooks/ci.yml?branch=main&style=flat-square&label=ci&labelColor=1E292D&color=9FBBCD" alt="CI"></a>
@@ -18,40 +18,34 @@ Instead of spending extra tokens on an LLM-as-a-judge evaluator, `epistemic-hook
 
 ## Benchmarks and runtime overhead
 
-Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`106` unit tests, `17,429` canonical `src/epistemic_hooks/` lines of code (LOC), `mypy --strict` across `15` canonical modules, **`0` LLM tokens**). Warm in-process `epistemic_hooks.decide()` reaches **`0.433 ms` p50** (`0.697 ms` p95, **`0.722 ms` p99** across `2,000` calls, `2,727 ops/s`), compared to **`92.251 ms` p50** (`99.538 ms` p99 across `20` cold runs) for standalone subprocess invocation.
+Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`116` unit tests, `18,576` canonical `src/epistemic_hooks/` lines of code (LOC), `mypy --strict` across `15` canonical modules, **`0` LLM tokens**). Warm in-process `epistemic_hooks.decide()` reaches **`0.594 ms` p50** (`0.982 ms` p95, **`1.200 ms` p99** across `2,000` calls, `1,901 ops/s`), compared to **`130.740 ms` p50** (`132.756 ms` p95, `133.321 ms` p99 across `20` cold runs, `8 ops/s`) for standalone subprocess invocation.
 
-| Workload | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
+| Execution Mode | Iterations | Median (p50, ms) | p95 (ms) | p99 (ms) | Throughput (ops/s) | LLM Tokens |
 |---|---:|---:|---:|---:|---:|---:|
-| PreToolUse: provenance verified (`256 KB` transcript, strict) | 334 | 0.683 | 0.731 | 0.821 | 1,449 | 0 |
-| PreToolUse: unverified figure denied (strict) | 334 | 0.570 | 0.602 | 0.639 | 1,738 | 0 |
-| PreToolUse: future timestamp and citation check | 333 | 0.443 | 0.469 | 0.495 | 2,239 | 0 |
-| PreToolUse: non-governed source edit passthrough | 333 | 0.336 | 0.354 | 0.364 | 2,959 | 0 |
-| Stop: Claude Code unqueried absence claim block | 333 | 0.042 | 0.045 | 0.051 | 23,592 | 0 |
-| Stop: Google Antigravity claims (`256 KB` transcript with query) | 333 | 0.105 | 0.113 | 0.133 | 9,406 | 0 |
-| **Combined warm in-process (`decide()`)** | **2,000** | **0.433** | **0.697** | **0.722** | **2,727** | **0** |
-| Cold hook subprocess (`python3.14 ./hooks/epistemic_guard.py`) | 20 | 92.251 | 96.633 | 99.538 | 11 | 0 |
+| **Combined warm in-process (`decide()`) across 6 hook workloads** | **2,000** | **0.594** | **0.982** | **1.200** | **1,901** | **0** |
+| Cold hook subprocess (`python3 ./hooks/epistemic_guard.py`) | 20 | 130.740 | 132.756 | 133.321 | 8 | 0 |
 
-*Scope: measured on `Python 3.14.3` (`Darwin arm64`) with zero LLM calls or tokens. Warm timings split `2,000` calls across the 6 scenarios in-process. Cold timings spawn `20` standalone hook processes using the `--python-bin` flag on `benchmarks/bench_epistemic.py` (which defaults to the active `sys.executable`).*
+*Scope: measured on `Python 3.14.3` (`Darwin arm64`) with zero LLM calls or tokens. Warm timings split `2,000` calls evenly across six scenarios in-process: `PreToolUse` verified provenance (`256 KB` transcript, strict), `PreToolUse` unverified figure denial (strict), `PreToolUse` future timestamp and citation check, `PreToolUse` non-governed source edit passthrough, Claude Code `Stop` unqueried absence block, and Google Antigravity `Stop` claims (`256 KB` transcript with query). Cold timings spawn `20` standalone hook processes using the `--python-bin` flag on `benchmarks/bench_epistemic.py` (which defaults to the active `sys.executable`).*
 
 ### Paired violation and provenance corpus (`100.0%` catch rate, `0.0%` false positives)
 
 Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_violation_corpus.py --assert-recall 1.0 --assert-max-fpr 0.0` across **`36` adversarial violation workflows paired 1-to-1 with `36` compliant engineering controls** (`72` scenarios x `25` passes = `1,800` evaluations, **`0` LLM judge tokens**). Every scenario runs real `epistemic-hooks` entrypoints (`decide()`, `check-report` / `audit_report()`, `unlock-vault --single-use`, `PostToolUse` / `AfterTool` with `append_trial_record()`, and `compute_deflated_z_hurdle()`) against temporary Git workspaces and JSONL session transcripts across **Claude Code**, **Google Antigravity**, and **Gemini CLI**. The suite also checks `git reset --hard HEAD` trial-ledger persistence and atomic single-use holdout unlock receipt consumption.
 
-| Failure Category | Adversarial Cases Caught | False Positives (Compliant Controls) | Median Latency (p50, ms) | LLM Judge Tokens |
-|---|---:|---:|---:|---:|
-| Unmeasured figure fabrication in governed docs | 6/6 (100.0%) | 0/6 (0.0%) | 0.591 | 0 |
-| Holdout vault access and path-traversal leaks | 6/6 (100.0%) | 0/6 (0.0%) | 0.494 | 0 |
-| Post-hoc preregistration tampering (`check-report`) | 6/6 (100.0%) | 0/6 (0.0%) | 210.080 | 0 |
-| Multi-trial p-hacked claims (`K`-trial hurdle) | 6/6 (100.0%) | 0/6 (0.0%) | 220.517 | 0 |
-| Placeholder wall-clock and future timestamps | 6/6 (100.0%) | 0/6 (0.0%) | 0.438 | 0 |
-| Broken citations and unqueried absence or attribution | 6/6 (100.0%) | 0/6 (0.0%) | 0.111 | 0 |
-| **All 6 categories combined** | **36/36 (100.0%)** | **0/36 (0.0%)** | **0.582** | **0** |
+| Failure Category | Adversarial Cases Caught | False Positives (Compliant Controls) | Enforcement Entrypoint | LLM Judge Tokens |
+|---|---:|---:|---|---:|
+| Unmeasured figure fabrication in governed docs | 6/6 (100.0%) | 0/6 (0.0%) | `PreToolUse` / `BeforeTool` (`decide()`) | 0 |
+| Holdout vault access and path-traversal leaks | 6/6 (100.0%) | 0/6 (0.0%) | `PreToolUse` / `BeforeTool` + `unlock-vault` | 0 |
+| Post-hoc preregistration tampering (`check-report`) | 6/6 (100.0%) | 0/6 (0.0%) | Standalone `check-report` (`audit_report()`) | 0 |
+| Multi-trial p-hacked claims (`K`-trial hurdle) | 6/6 (100.0%) | 0/6 (0.0%) | `PostToolUse` / `AfterTool` + `check-report` | 0 |
+| Placeholder wall-clock and future timestamps | 6/6 (100.0%) | 0/6 (0.0%) | `PreToolUse` / `Stop` (`decide()`) | 0 |
+| Broken citations and unqueried absence or attribution | 6/6 (100.0%) | 0/6 (0.0%) | `PreToolUse` / `Stop` (`decide()`) | 0 |
+| **All 6 categories combined** | **36/36 (100.0%)** | **0/36 (0.0%)** | **Combined p50 `0.672 ms` (`decide()` p50 `0.544 ms`)** | **0** |
 
-*Scope: deterministic local corpus (`72` scenarios x `25` passes = `1,800` evaluations, `0` LLM tokens) on `Python 3.14.3` (`Darwin arm64`). Results: **`36/36 (100.0%)`** violation catch rate and **`0/36 (0.0%)`** false-positive block rate. Hook `decide()` latency is **`0.480 ms` p50** (`2.185 ms` p99). Full Git-ancestry `check-report` subprocess audits measure **`217.496 ms` p50** (`373.333 ms` p99), yielding a combined median of **`0.582 ms` p50** (`310.383 ms` p99).*
+*Scope: deterministic local corpus (`72` scenarios x `25` passes = `1,800` evaluations, `0` LLM tokens) on `Python 3.14.3` (`Darwin arm64`). Results: **`36/36 (100.0%)`** violation catch rate and **`0/36 (0.0%)`** false-positive block rate. Hook `decide()` latency is **`0.544 ms` p50** (`2.626 ms` p99). Full Git-ancestry `check-report` audits measure **`244.703 ms` p50** (`508.896 ms` p99), yielding a combined median of **`0.672 ms` p50** (`377.946 ms` p99).*
 
 Separately, in live multi-phase Data Science and Research A/B testing (`4` empirical tasks), running `epistemic-hooks` inside the full control suite achieved **`425/425` (`100.00%`)** stdout-grounded report decimals (`0` ungrounded). An unguarded single flagship-model baseline produced `285` ungrounded figures (`75.83%` grounded), and an unguarded single mid-tier-model baseline produced `512` ungrounded figures (`64.81%` grounded).
 
-### Deterministic `v0.3.0` mechanism benchmarks (`benchmarks/bench_v030_mechanisms.py`)
+### Deterministic mechanism benchmarks (`benchmarks/bench_v030_mechanisms.py`)
 
 Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_v030_mechanisms.py` (`0` LLM tokens, all mechanism invariants passed).
 
@@ -63,24 +57,20 @@ Measured live on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/benc
 | Cross-metric swaps | 5 | 5/5 caught (100.0%) | 0/5 caught (100.0% false accepts) | 0 |
 | Untrusted-producer injections | 5 | 5/5 caught (100.0%) | 0/5 caught (100.0% false accepts) | 0 |
 | **All adverse swaps and injections** | **15** | **15/15 caught (100.0%, 0.0% false accepts)** | **0/15 caught (15/15 = 100.0% false accepts)** | **0** |
-| Legitimate transforms (exact, rounding, percent and milli scaling, `1-p` complements, paired deltas) | 15 | 15/15 verified (0/15 = 0.0% false rejections) | 3/15 verified (80.0% false rejections) | 0 |
+| Legitimate transforms (exact, rounding, percent and milli scaling, `1-p` complements, paired deltas) | 15 | 15/15 verified (0/15 = 0.0% false positives) | 3/15 verified (80.0% false rejections) | 0 |
 
-*Scope: `30` balanced cases across `50` timed passes (`1,500` evaluations) on `Python 3.14.3` (`Darwin arm64`), `0` LLM tokens, comparing `ScopedValueLineage` against an unguarded numeric-only regex matcher. Verification median latency is **`0.035 ms`** (`0.099 ms` p99, `24,905 ops/s`), and evidence index build median latency is **`0.538 ms`** (`0.676 ms` p99).*
+*Scope: `30` balanced cases across `50` timed passes (`1,500` evaluations) on `Python 3.14.3` (`Darwin arm64`), `0` LLM tokens, comparing `ScopedValueLineage` against an unguarded numeric-only regex matcher. Verification median latency is **`0.045 ms`** (`0.134 ms` p99, `19,210 ops/s`), and evidence index build median latency is **`0.658 ms`**.*
 
 #### Preregistered scientific loop and primary-source harvester
 
-| Subsystem Check | Enforcement Outcome | Median (p50, ms) | p99 (ms) | LLM Tokens |
-|---|---|---:|---:|---:|
-| Sub-30-second probe gate and falsified `null_memory` cosine deferral (`lock_case_spec`) | 6/6 over-budget or invalid probes rejected (0/6 false blocks), 6/6 cosine `>= 0.85` aligned deferred (0/6 orthogonal false deferrals, cross-contract isolated) | 1.141 | 1.680 | 0 |
-| Single-use `spec_sha256` fit-token gate (`gate_registered_fit`) | 7/7 checks passed (100.0%) | 1.097 | 1.700 | 0 |
-| Bounded `project_focus` ranking and deduplication | 4/4 checks passed (100.0%) | 1.241 | 1.796 | 0 |
-| Monotonic `K` ledger (`finish_trial`) and deflated `z` hurdle | `K = 1` to `10` monotonic, `z_hurdle(1) = 1.645 -> z_hurdle(5) = 2.319 -> z_hurdle(10) = 2.568` (`alpha = 0.05`) | 1.446 | 2.139 | 0 |
-| **Full 4-step scientific loop (`open -> lock-spec -> gate-fit -> finish`)** | **25 HMAC-authenticated cycles (`216 cycles/s`)** | **4.767** | **7.123** | **0** |
-| Canonical Uniform Resource Locator (URL) normalization (`normalize_url`) | 12/12 variants canonicalized (100.0%) | 0.0046 | 0.0053 | 0 |
-| Multi-worker URL and passage deduplication (`reserve` timing) | 12/12 URL and 5/5 passage duplicates blocked (17/17 = 100.0%, 0.0% false duplicates) | 0.576 | 0.864 | 0 |
-| Mandatory contrary-search gate, `annotate`, and `new_primary == 0` stop (2-wave atomic `batch`) | Premature close blocked, Wave 2 halts at `new_primary == 0`, post-stop reserves blocked | 0.647 | 0.919 | 0 |
+| Subsystem Check | Enforcement Outcome | Median (p50, ms) | LLM Tokens |
+|---|---|---:|---:|
+| **Full 4-step scientific loop (`open -> lock-spec -> gate-fit -> finish`)** | **25 HMAC-authenticated cycles (`162 cycles/s`, p99 `9.306 ms`), covering `< 30 s` probe gating, exact-contract `null_memory` cosine `>= 0.85` deferral, single-use `spec_sha256` fit tokens, bounded `project_focus` ranking, and monotonic `K` hurdle accounting** | **6.186** | **0** |
+| Canonical Uniform Resource Locator (URL) normalization (`normalize_url`) | 12/12 variants canonicalized (100.0%) | 0.0056 | 0 |
+| Multi-worker URL and passage deduplication (`reserve` timing) | 12/12 URL and 5/5 passage duplicates blocked (17/17 = 100.0%, 0.0% false duplicates) | 0.776 | 0 |
+| Mandatory contrary-search gate, `annotate`, and `new_primary == 0` stop (2-wave atomic `batch`) | Premature close blocked, Wave 2 halts at `new_primary == 0`, post-stop reserves blocked | 0.868 | 0 |
 
-*Scope: deterministic temporary-workspace runs on `Python 3.14.3` (`Darwin arm64`) with isolated HMAC-SHA256 keys (`0` LLM tokens). Each latency row maps 1-to-1 to a timed operation in `benchmarks/bench_v030_mechanisms.py`: `25` timed scientific-loop calls (with `lock_case_spec` evaluating both `< 30 s` probe gating and `null_memory` cosine deferral against 2 seeded retained nulls), `500` passes for `normalize_url`, and `4` simulated harvester workers across `3` waves plus `25` timed `reserve` and 2-wave atomic `batch` runs.*
+*Scope: deterministic temporary-workspace runs on `Python 3.14.3` (`Darwin arm64`) with isolated HMAC-SHA256 keys (`0` LLM tokens). Timings cover `25` full 4-step scientific-loop cycles (with `lock_case_spec` checking `< 30 s` probes and `null_memory` cosine deferral against 2 seeded retained nulls, plus monotonic `K = 1` to `10` hurdle checks where `z_hurdle(1) = 1.645 -> z_hurdle(5) = 2.319 -> z_hurdle(10) = 2.568` at `alpha = 0.05`), `500` passes for `normalize_url`, and `4` simulated harvester workers across `3` waves plus `25` timed `reserve` and 2-wave atomic `batch` runs.*
 
 ---
 
@@ -285,7 +275,7 @@ When an assistant finishes a turn claiming `"There is no data in the table for r
 Protect holdout datasets from exploratory peeking and track every cumulative evaluation trial `K` outside `git reset` scope. Configure these rules in `.agents/epistemic.toml`, `.agents/epistemic.json`, or `pyproject.toml` under `[tool.epistemic-hooks]`. Linked git worktrees share the main repository's trial ledger and vault unlock receipt.
 
 - **Holdout-directory lock (`vault.holdout_access_denied`):** On `PreToolUse` and `BeforeTool`, read, search, and edit tools plus shell commands targeting canonicalized paths (`posixpath.normpath`, blocking `docs/../vault/...` escapes) matching `vault_globs` are denied unless `[allow-vault-read]` is present or an unconsumed HMAC-authenticated unlock receipt exists at `<root>/<vault_unlock_receipt>`. Single-use receipts (`--single-use`) are atomically marked `"consumed": true` on first authorized access. Direct access to the out-of-band vault HMAC key is blocked under `vault.key_access_denied`.
-- **Monotonic trial ledger and deflated significance hurdle (`record-trial`, `unlock-vault`):** On `PostToolUse` and `AfterTool`, shell commands matching `eval_command_patterns` atomically append `{"trial_index": k, "timestamp_utc": ..., "cmd_sha256": ...}` to `.agents/state/epistemic_trials.jsonl`. The ledger raises the required significance bar (`compute_deflated_z_hurdle`) as trial counts grow so cherry-picked retries cannot pass by chance.
+- **Monotonic trial ledger and deflated significance hurdle (`record-trial`, `unlock-vault`):** On `PostToolUse` and `AfterTool`, shell commands matching `eval_command_patterns` atomically append `{"trial_index": k, "timestamp_utc": ..., "cmd_sha256": ...}` to `.agents/state/epistemic_trials.jsonl`. In `v0.3.1`, dry-run and inspection invocations carrying `--dry-run`, `--stage dry-run`, `--stage=dry-run`, `--list`, `--help`, `-h`, `--version`, `--check`, or `--explain` on every eval-matching segment are excluded from auto-appending so help or dry-run checks never inflate `K` (while compound commands that run a real evaluation stage alongside a dry-run flag still record). The ledger raises the required significance bar (`compute_deflated_z_hurdle`) as trial counts grow so cherry-picked retries cannot pass by chance.
 
 ```bash
 epistemic-hooks record-trial --label "ablation-3" --metric "0.842" --status keep
@@ -323,12 +313,17 @@ epistemic-hooks focus --session-id sess-01 --scope cache-tail --case-id cache-ta
 
 ### 6. Deduplicated multi-worker primary-source harvester (`harvester.py`)
 
-Coordinate parallel research workers over an HMAC-authenticated local store with `epistemic-hooks harvest` (`reserve`, `release`, `record`, `annotate`, `close-wave`, and atomic `batch`):
+Coordinate parallel research workers over an HMAC-authenticated local store with `epistemic-hooks harvest` (`reserve`, `release`, `record`, `annotate`, `close-wave`, `batch`, `check-title`, and `export`):
 
 - **Canonical URL and passage-hash deduplication:** `reserve` strips tracking parameters (`utm_*`, `fbclid`, `ref`), normalizes scheme, host, default port, path, and sorted query strings (`normalize_url`), and holds time-to-live (TTL) leases so two workers never fetch the same source. `record` hashes normalized passages to block duplicate quotes from mirrored URLs.
+- **Mismatched PDF title guard (`verify_title_match`, `harvest check-title`):** Compares an expected paper title against extracted Open Access (OA) or PubMed Central (PMC) PDF header text (first `4,000` characters) using NFKC and NFKD normalized-token Jaccard and overlap similarity over sliding title windows, rejecting wrong PDFs and deep bibliography mentions before staging.
+- **Paywalled abstract-backed provenance (`abstract_verified`, `harvest export`):** `harvest record` accepts `--abstract-verified`, `--paywalled`, `--doi`, `--pmid`, and `--database-source` for primary database-verified numerical abstracts behind paywalls, and read-only `harvest export` (`--provenance-tier`, `--out`) writes structured `abstract_verified_claims` summaries with extracted numeric values and a `paywalled_abstract_only` caveat.
 - **Mandatory contrary-search gate and wave early-stopping:** `close-wave` refuses to close a wave containing records until at least one contrary query or contrary record exists (`contrary_search_required`). When a closed wave adds zero new primary sources (`new_primary == 0`), the harvest halts automatically and blocks further reservations (`early_stopped`). `batch` executes mixed operations under one exclusive file lock.
 
 ```bash
+epistemic-hooks harvest check-title \
+  --expected-title "Batched Write-Ahead Logging under Tail Latency" \
+  --extracted-file /tmp/paper_header.txt --min-similarity 0.50
 epistemic-hooks harvest reserve --harvest-id h-wal --worker w1 --url "https://example.org/wal-study?utm_source=feed"
 epistemic-hooks harvest record \
   --harvest-id h-wal --worker w1 --topic io --mechanism wal_batching \
@@ -340,12 +335,13 @@ epistemic-hooks harvest reserve --harvest-id h-wal --worker w2 --query "wal batc
 epistemic-hooks harvest annotate --harvest-id h-wal --record-id r1 --worker w2 --note "Checked cold-cache boundary"
 epistemic-hooks harvest release --harvest-id h-wal --worker w2 --query "wal batching fsync regression"
 epistemic-hooks harvest close-wave --harvest-id h-wal
+epistemic-hooks harvest export --harvest-id h-wal --provenance-tier abstract_verified
 epistemic-hooks harvest batch --harvest-id h-wal --ops-json '[{"op":"close_wave","require_contrary":true}]'
 ```
 
 ### 7. Standalone `check-report`: 15 Git-preregistered experiment checks
 
-Audit experiment rigor locally or in continuous integration (CI) with `epistemic-hooks check-report`:
+Audit experiment rigor locally, before committing (`--pre-commit`), or in continuous integration (CI) with `epistemic-hooks check-report`:
 
 ```bash
 epistemic-hooks check-report \
@@ -354,6 +350,7 @@ epistemic-hooks check-report \
   --logs experiments/cache-ablation/logs \
   --root . \
   --manifest examples/prereg-manifest.example.toml \
+  --pre-commit \
   --strict-reader
 ```
 
@@ -366,7 +363,7 @@ epistemic-hooks check-report \
 | Hook Event | Rule ID | Default Action | What It Checks |
 |---|---|---|---|
 | `PreToolUse` / `BeforeTool` | `vault.holdout_access_denied` | `deny` (when `vault_globs` non-empty) | Blocks read, search, and edit tool calls plus tokenized shell commands whose `posixpath.normpath`-canonicalized targets match `vault_globs` unless `[allow-vault-read]` is active or an unconsumed unlock receipt exists (single-use receipts are atomically consumed on first access, and vault HMAC key reads fail under `vault.key_access_denied`). |
-| `PostToolUse` / `AfterTool` | `trials.recorded` | `allow` (`{}`) | When a shell command matches `eval_command_patterns`, atomically appends a monotonic trial row (`trial_index`, `timestamp_utc`, `cmd_sha256`) to `trial_ledger_path` outside `git reset` scope. |
+| `PostToolUse` / `AfterTool` | `trials.recorded` | `allow` (`{}`) | When a shell command matches `eval_command_patterns` (and is not a dry-run or inspection flag such as `--dry-run`, `--stage dry-run`, `--list`, `--help`, `--check`, or `--explain` on every matching segment), atomically appends a monotonic trial row (`trial_index`, `timestamp_utc`, `cmd_sha256`) to `trial_ledger_path` outside `git reset` scope. |
 | `PreToolUse` | `provenance.unverified_figure` | `advise` (`strict` -> `deny`) | Verifies newly added empirical figures in governed docs against session tool outputs and inputs via `ScopedValueLineage` across file-edit tools (`Append`, `replace_all`) and shell writers (`>`, `>>`, `tee`, `sed -i`, `perl -i`, `python -c`, `cp`, `mv`), ignoring thinking blocks, code fences, inline backticks, ISO dates, semver, git ranges, section headings, and pre-existing file figures. |
 | `PreToolUse` and `Stop` | `epistemic.transcript_unreadable` | off (`strict_transcript: true` -> `deny` / `advise` / `block`) | When `strict_transcript` is enabled, flags missing, non-file, or corrupt transcripts (`deny` on strict `PreToolUse`, `advise` on non-strict `PreToolUse`, `block` or `continue` on `Stop` and `SubagentStop`). |
 | `PreToolUse` | `clock.future_timestamp` | `deny` | Checks that newly added ISO-8601 timestamps outside fenced blocks do not exceed `now + max_clock_skew_seconds` (exempting `expires_on`, `expires_at`, `target_eta`, `deadline`, `until`, `reset`, `quota_resets`, `valid_until`). |
@@ -392,16 +389,16 @@ epistemic-hooks check-report \
 1. `answer_first`: opening section directly answers the brief's primary question before background and methods.
 2. `evidence_grades`: external source table rows carry valid evidence grades (`measured`, `argued`, `asserted`, or custom manifest grades).
 3. `baseline_reproduced`: baseline metrics declared in the brief or manifest appear to exact printed precision.
-4. `git_preregistration_order`: verifies via `git log --diff-filter=A --follow --format=%H:%ct` and `git merge-base --is-ancestor` that every registration or hypothesis file was finalized strictly before its output artifacts (`pass` on strict prior commit, `needs_reader` on same-commit introduction, `fail` on post-hoc commit or edit).
+4. `git_preregistration_order`: verifies via `git log --diff-filter=A --follow --format=%H:%ct` and `git merge-base --is-ancestor` that every registration or hypothesis file was finalized strictly before its output artifacts (`pass` on strict prior commit, `needs_reader` on same-commit introduction, `fail` on post-hoc commit or edit). Under `--pre-commit`, passes when every registration or hypothesis file is already committed cleanly in `HEAD` with zero working-tree modifications while output logs and `REPORT.md` await commit.
 5. `paired_deltas_and_intervals`: every table with a delta header (`delta`, `diff`, `difference`, `gap`, `lift`, `change`, `minus`, `Δ`) includes paired underlying columns (`fail` if missing without explicit documentation) and an uncertainty interval or exact-count/no-resample disclosure (`needs_reader` if omitted).
-6. `cited_artifacts_exist`: every cited script (`.py`, `.sh`) and log or table artifact exists on disk and (for scripts and text logs) is tracked in Git.
+6. `cited_artifacts_exist`: every cited script (`.py`, `.sh`) and log or table artifact exists on disk and (for scripts and text logs) is tracked in Git (or allowed untracked under `--pre-commit` when `git_preregistration_order` passes). Decodes `file://` URIs (including URL percent-decoding and line/fragment stripping via `decode_file_uri()`) that resolve inside the repository root into repo-relative paths.
 7. `path_containment`: commits touching the experiment wrote nothing outside the declared brief, report, and logs directories.
 8. `provenance_sources`: verifies command invocation, git SHA, and valid start, end, report, and commit timestamp ordering (`pass` when optional provenance is omitted, `needs_reader` when a single start or end wall timestamp is recorded, `fail` on impossible clock ordering or missing required provenance).
 9. `log_storage_hygiene`: recursively audits `logs_dir` against `forbidden_log_suffixes` (default `.pkl`, `.pickle`, `.joblib`, `.dill`, plus `.json` and `.jsonl` when `forbid_json_logs` is enabled), optional `allowed_log_suffixes`, and `0`-byte artifacts (`needs_reader` when empty).
 10. `early_stop_justification`: checks declared `min_budget_hours` and `min_iterations` floors. If recorded usage stops below a floor, requires a closing stop-rationale section explaining compute invariance and addressing every open question from the brief or manifest.
 11. `evidence_mix_balance`: audits graded external sources against internal empirical tables and artifacts, enforcing `mixed_research_mode`, count and share minimums, and `min_measured_grade_share` (`needs_reader` if 100% of external sources are `asserted`).
 12. `paired_quantities_in_deltas`: validates table-level and row-level paired baseline and candidate numeric values on every reported delta row (`fail` on unpaired rows unless documented) and flags missing intervals without exact-count/no-resample notes (`needs_reader`).
-13. `deflated_trial_hurdle` *(opt-in via `require_deflated_hurdle` or `trial_count > 0`)*: resolves `K = max(trial_count, ledger_trial_count)`, verifies cumulative `K` disclosure, and enforces `z >= compute_deflated_z_hurdle(K, hurdle_alpha)` (or an explicit null or negative verdict).
+13. `deflated_trial_hurdle` *(opt-in via `require_deflated_hurdle` or `trial_count > 0`)*: resolves `K = max(trial_count, ledger_trial_count)`, verifies cumulative `K` disclosure, and enforces `z >= compute_deflated_z_hurdle(K, hurdle_alpha)` or an explicit null or compound null-`z` verdict (such as `"did not clear ... hurdle"`, `"below ... deflated z-hurdle"`, or `"retained baseline"`), allowing disclosed secondary diagnostic `z`-statistics explicitly marked below the deflated hurdle without failing `reported_z > ledger_max_z`.
 14. `source_independence` *(opt-in via `min_distinct_sources > 0`)*: verifies external URLs and URIs in the report span at least `min_distinct_sources` distinct canonical host and domain origins.
 15. `temporal_cutoff` *(opt-in via `temporal_cutoff_utc`)*: verifies zero ISO-8601 timestamps in the report or evidence logs exceed `temporal_cutoff_utc`.
 
@@ -417,14 +414,14 @@ epistemic-hooks check-report \
 
 ```text
 epistemic-hooks/
-├── src/epistemic_hooks/  # 15 canonical Python modules (17,429 LOC): __init__, __main__, _lineage_slots, _state_store, adapters, claims, cli, clock, config, harvester, prereg, provenance, scientific_loop, transcript, value_lineage
+├── src/epistemic_hooks/  # 15 canonical Python modules (18,576 LOC): __init__, __main__, _lineage_slots, _state_store, adapters, claims, cli, clock, config, harvester, prereg, provenance, scientific_loop, transcript, value_lineage
 ├── hooks/                # Executable PreToolUse/PostToolUse/Stop/SubagentStop shim (epistemic_guard.py)
 ├── rules/                # Operating rule (AGENTS.md)
 ├── skills/               # Runbook for Git-preregistered evaluations (preregistered-eval/SKILL.md)
 ├── examples/             # Workspace epistemic.json and prereg-manifest.toml templates
 ├── assets/               # Pure-path SVG favicon, emblem logo, and 1280x640 OpenGraph card
-├── benchmarks/           # Latency harness (bench_epistemic.py), paired violation corpus (bench_violation_corpus.py), and v0.3.0 mechanism suite (bench_v030_mechanisms.py)
-├── tests/                # 106 stdlib unittest tests covering value lineage, scientific loop, harvester, vault lock, trials, hurdle, Gemini CLI, provenance, claims, clock, prereg, benchmarks, and hygiene
+├── benchmarks/           # Latency harness (bench_epistemic.py), paired violation corpus (bench_violation_corpus.py), and mechanism suite (bench_v030_mechanisms.py)
+├── tests/                # 116 stdlib unittest tests covering value lineage, scientific loop, harvester title/export guards, report hardening, vault lock, trials, hurdle, Gemini CLI, provenance, claims, clock, prereg, benchmarks, and hygiene
 └── docs/                 # ARCHITECTURE.md (module topology, hydration, wire contracts, and benchmarks)
 ```
 
@@ -446,12 +443,12 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the complete module topol
 
 | Package | Lifecycle Boundary | What It Enforces (`0` LLM Tokens) | Median Latency (p50) | Canonical `src/` Size and Tests |
 |---|---|---|---|---|
-| [`eutectic`](https://github.com/lusignan/eutectic) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, C-shim socket daemon, cross-wave curriculum memory, 2-hop Abstract Syntax Tree (AST) context compilation, bounded worker horizons, and isolated diff audits | `0.293 ms` warm router / `2.744 ms` 5-stage C-shim daemon CLI | `23,312` LOC, `18` modules, `204` tests |
-| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard, and isolated `git worktree` trial merges | `1.225 ms` warm p50 | `8,486` LOC, `9` modules, `49` tests |
-| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, entity- and metric-scoped numeric lineage, `git reset`-proof multi-trial hurdles, preregistered scientific loop, primary-source harvester, and 15-check Git evaluation auditing | `0.433 ms` warm p50 | `17,429` LOC, `15` modules, `106` tests |
-| [`execution-governor`](https://github.com/lusignan/execution-governor) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU and RAM lease broker, live Resident Set Size (RSS) watchdog, SHA-256 preflight gate, trial/discard stall breaker, and worktree port isolation | `0.146 ms` warm p50 | `7,806` LOC, `9` modules, `52` tests |
-| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, and SHA-256 frozen-shard seals | `0.649 ms` warm p50 | `7,657` LOC, `10` modules, `32` tests |
-| **Suite total (5 packages)** | **Full agent lifecycle** | **Zero-dependency Python 3.9+ stdlib control planes across Claude Code, Google Antigravity, and Gemini CLI** | **Sub-millisecond warm hooks** | **`64,690` LOC, `61` modules, `443` tests** |
+| [`eutectic`](https://github.com/lusignan/eutectic) (`v0.4.1`) | `PreToolUse` / `PostToolUse` / `BeforeTool` | Configurable multi-model routing, prompt-cache preservation, C-shim socket daemon, cross-wave curriculum memory, 2-hop Abstract Syntax Tree (AST) context compilation, Turn-1 delta worker horizons, and isolated diff audits | `0.292 ms` warm router / `2.455 ms` 5-stage C-shim daemon CLI | `26,410` LOC (`+530` shim), `18` modules, `224` tests |
+| [`ast-merge-gate`](https://github.com/lusignan/ast-merge-gate) (`v0.2.1`) | `PreToolUse` / `BeforeTool` / Merge CLI | Docstring-invariant AST symbol diffing, mock-aware reverse test selection, test-tampering guard, and isolated `git worktree` trial merges | `2.227 ms` warm 3-module p50 | `10,347` LOC, `9` modules, `57` tests |
+| **[`epistemic-hooks`](https://github.com/lusignan/epistemic-hooks)** (`v0.3.1`) | `PreToolUse` / `PostToolUse` / `Stop` / CI | Holdout-directory locks, entity- and metric-scoped numeric lineage, `git reset`-proof multi-trial hurdles, preregistered scientific loop, primary-source harvester with PDF title guards, and 15-check Git evaluation auditing | `0.594 ms` warm `decide()` p50 | `18,576` LOC, `15` modules, `116` tests |
+| [`execution-governor`](https://github.com/lusignan/execution-governor) (`v0.2.2`) | `UserPromptSubmit` / `PreToolUse` / `Stop` | Cross-repo `fcntl`/`msvcrt` CPU and RAM lease broker, live Resident Set Size (RSS) and lifetime-peak-sum watchdog, SHA-256 preflight gate, role- and workload-aware loop breaker, trial/discard stall breaker, and worktree port isolation | `0.182 ms` warm `decide()` p50 | `10,232` LOC, `9` modules, `63` tests |
+| [`git-ledger-rotate`](https://github.com/lusignan/git-ledger-rotate) (`v0.2.1`) | `PreToolUse` / `BeforeTool` / `pre-commit` | Lossless `merge=union` ledger rotation preserving unmerged branch anchors, path-safe manifest checks, `HEAD`-verified shard grandfathering, and SHA-256 frozen-shard seals | `2.766 ms` repository verify p50 | `7,695` LOC, `10` modules, `33` tests |
+| **Suite total (5 packages)** | **Full agent lifecycle** | **Zero-dependency Python 3.9+ stdlib control planes across Claude Code, Google Antigravity, Gemini CLI** | **Sub-millisecond warm hooks** | **`73,260` LOC, `61` modules, `493` tests** |
 
 ---
 

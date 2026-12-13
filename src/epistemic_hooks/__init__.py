@@ -55,6 +55,9 @@ from .config import (
     matches_path_globs,
     normalize_rel_path,
 )
+from .harvester import (
+    verify_title_match,
+)
 from .prereg import (
     VALID_CHECK_STATUSES,
     CheckResult,
@@ -111,7 +114,7 @@ from .transcript import (
     strip_thinking_blocks,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 __all__ = [
     "ANTIGRAVITY_KEYS",
@@ -207,5 +210,6 @@ __all__ = [
     "text_has_source_citation",
     "text_has_verbatim_quote",
     "turn_has_query_evidence",
+    "verify_title_match",
     "write_vault_unlock_receipt",
 ]

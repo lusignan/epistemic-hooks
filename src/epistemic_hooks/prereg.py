@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from .clock import parse_iso_timestamp
+from .clock import _strip_line_col_suffix, decode_file_uri, parse_iso_timestamp
 from .config import (
     EpistemicConfig,
     ReportConfig,
@@ -1091,6 +1091,8 @@ def _check_git_preregistration_order(
     manifest: dict[str, Any],
     manifest_path: Path | None = None,
     ledger_rows: tuple[dict[str, Any], ...] = (),
+    *,
+    pre_commit: bool = False,
 ) -> CheckResult:
     rc_git, _, _ = _run_git(repo_root, ["rev-parse", "--is-inside-work-tree"])
     if rc_git != 0:
@@ -1208,7 +1210,7 @@ def _check_git_preregistration_order(
             continue
         out_commits.append((rel, info[0], info[1]))
 
-    if not out_commits:
+    if not out_commits and not pre_commit:
         return CheckResult(
             name="git_preregistration_order",
             status="needs_reader",
@@ -1220,12 +1222,39 @@ def _check_git_preregistration_order(
     review_evidence: list[str] = []
     pass_evidence: list[str] = []
 
+    if pre_commit and outside_reg_files:
+        for ext_reg in outside_reg_files[:4]:
+            fail_evidence.append(f"Pre-commit check failed: registration file outside repo_root: {ext_reg}")
+
     for r_rel, r_first_sha, _r_first_ts, r_latest_sha, _r_latest_ts in reg_commits:
         rc_st, st_out, _ = _run_git(root_res, ["status", "--porcelain", "--", r_rel])
-        if rc_st == 0 and st_out.strip():
+        is_dirty = rc_st == 0 and bool(st_out.strip())
+        if is_dirty:
             fail_evidence.append(
                 f"Dirty registration working-tree change on {r_rel} while output artifacts exist"
             )
+        if pre_commit:
+            head_blob = _git_blob_sha_at_commit(root_res, "HEAD", r_rel)
+            if not head_blob:
+                fail_evidence.append(
+                    f"Pre-commit check failed: registration file '{r_rel}' is not committed in HEAD"
+                )
+            else:
+                try:
+                    reg_bytes = (root_res / r_rel).read_bytes()
+                    reg_disk_blob = compute_git_blob_sha(reg_bytes)
+                except OSError:
+                    reg_bytes, reg_disk_blob = b"", ""
+                if reg_disk_blob and not _git_blob_matches_disk(head_blob, reg_bytes, reg_disk_blob):
+                    fail_evidence.append(
+                        f"Committed HEAD blob mismatch for {r_rel}: HEAD has "
+                        f"{head_blob[:12]}, disk has {reg_disk_blob[:12]}"
+                    )
+                elif untracked_outputs and not is_dirty:
+                    pass_evidence.append(
+                        f"Pre-commit: {r_rel} committed cleanly in HEAD ({r_latest_sha[:10]}) "
+                        f"with 0 modifications while {len(untracked_outputs)} output artifact(s) await commit"
+                    )
         for o_rel, o_sha, _o_ts in out_commits:
             if r_first_sha == o_sha:
                 if r_latest_sha == o_sha:
@@ -1373,10 +1402,17 @@ def _check_git_preregistration_order(
             summary="Registration and output artifact(s) share a commit or lack linear ancestry.",
             evidence=tuple(review_evidence[:10]),
         )
+    if pre_commit and untracked_outputs and not out_commits:
+        summary = (
+            "Pre-commit check passed: every registration/hypothesis file is committed in HEAD "
+            "with 0 modifications while output artifacts await commit."
+        )
+    else:
+        summary = "Every registration/hypothesis file was finalized strictly before its output artifacts."
     return CheckResult(
         name="git_preregistration_order",
         status="pass",
-        summary="Every registration/hypothesis file was finalized strictly before its output artifacts.",
+        summary=summary,
         evidence=tuple(pass_evidence[:10]),
     )
 
@@ -1491,7 +1527,49 @@ def _check_paired_deltas_and_intervals(
     )
 
 
-def _extract_cited_artifact_refs(report_text: str) -> list[tuple[int, str]]:
+_UNCONTAINED_FILE_URI_PREFIX: str = "uncontained_file_uri:"
+
+
+def _normalize_cited_artifact_ref(
+    raw: str,
+    *,
+    repo_root: Path | None = None,
+) -> str:
+    """Normalize a Markdown/backtick artifact reference, decoding file:// URIs inside repo_root."""
+    low = raw.lower()
+    if not raw or any(ch.isspace() for ch in raw):
+        return ""
+    if low.startswith("file://"):
+        decoded = decode_file_uri(raw)
+        if not decoded or any(ch in decoded for ch in ("*", "?", "<", ">")):
+            return ""
+        raw_clean = raw.split("#", 1)[0].split("?", 1)[0]
+        if repo_root is None:
+            return f"{_UNCONTAINED_FILE_URI_PREFIX}{raw_clean}"
+        local_path = Path(decoded)
+        try:
+            root_res = repo_root.resolve()
+            rel = local_path.resolve().relative_to(root_res).as_posix()
+        except (OSError, ValueError):
+            return f"{_UNCONTAINED_FILE_URI_PREFIX}{raw_clean}"
+        if rel and rel != ".":
+            return rel
+        return ""
+    if (
+        raw.startswith(("#", "-", "$", "/"))
+        or any(ch in raw for ch in ("*", "?", "<", ">"))
+        or low.startswith(("http://", "https://", "mailto:", "conversation://"))
+    ):
+        return ""
+    clean_ref = raw.split("#", 1)[0].split("?", 1)[0]
+    return _strip_line_col_suffix(clean_ref)
+
+
+def _extract_cited_artifact_refs(
+    report_text: str,
+    *,
+    repo_root: Path | None = None,
+) -> list[tuple[int, str]]:
     cleaned = strip_fenced_code_blocks(report_text)
     refs: list[tuple[int, str]] = []
     seen: set[str] = set()
@@ -1502,23 +1580,13 @@ def _extract_cited_artifact_refs(report_text: str) -> list[tuple[int, str]]:
         for m in _BACKTICK_RE.finditer(line):
             candidates.append(m.group(1).strip())
         for raw in candidates:
-            low = raw.lower()
-            if (
-                not raw
-                or raw.startswith(("#", "-", "$", "/"))
-                or any(ch.isspace() for ch in raw)
-                or any(ch in raw for ch in ("*", "?", "<", ">"))
-                or low.startswith(("http://", "https://", "mailto:", "conversation://"))
-            ):
+            clean_ref = _normalize_cited_artifact_ref(raw, repo_root=repo_root)
+            if not clean_ref:
                 continue
-            clean_ref = raw.split("#", 1)[0].split("?", 1)[0]
-            if ":" in clean_ref:
-                left, right = clean_ref.rsplit(":", 1)
-                if right.isdigit():
-                    clean_ref = left
-            ext = Path(clean_ref).suffix.lower()
-            if ext not in _ALL_ARTIFACT_EXTENSIONS:
-                continue
+            if not clean_ref.startswith(_UNCONTAINED_FILE_URI_PREFIX):
+                ext = Path(clean_ref).suffix.lower()
+                if ext not in _ALL_ARTIFACT_EXTENSIONS:
+                    continue
             if clean_ref not in seen:
                 seen.add(clean_ref)
                 refs.append((lineno, clean_ref))
@@ -1530,16 +1598,23 @@ def _check_cited_artifacts_exist(
     repo_root: Path,
     report_path: Path,
     logs_dir: Path,
+    *,
+    pre_commit: bool = False,
 ) -> CheckResult:
     root_res = repo_root.resolve()
     in_git = _run_git(root_res, ["rev-parse", "--is-inside-work-tree"])[0] == 0
-    refs = _extract_cited_artifact_refs(report_text)
+    refs = _extract_cited_artifact_refs(report_text, repo_root=root_res)
 
     missing_ev: list[str] = []
     untracked_ev: list[str] = []
     ok_count = 0
+    pending_commit_count = 0
 
     for lineno, ref in refs:
+        if ref.startswith(_UNCONTAINED_FILE_URI_PREFIX):
+            raw_uri = ref[len(_UNCONTAINED_FILE_URI_PREFIX) :]
+            untracked_ev.append(f"L{lineno}: cited artifact outside repo root: {raw_uri}")
+            continue
         found_path: Path | None = None
         for base in (root_res, report_path.parent.resolve(), logs_dir.resolve()):
             cand = (base / ref).resolve()
@@ -1549,14 +1624,20 @@ def _check_cited_artifacts_exist(
         if found_path is None:
             missing_ev.append(f"L{lineno}: cited artifact not found on disk: {ref}")
             continue
+        try:
+            rel = found_path.relative_to(root_res).as_posix()
+        except ValueError:
+            untracked_ev.append(f"L{lineno}: cited artifact outside repo root: {ref}")
+            continue
         ext = found_path.suffix.lower()
-        if in_git and (ext in _SCRIPT_EXTENSIONS or ext in _TEXT_LOG_EXTENSIONS):
-            try:
-                rel = found_path.relative_to(root_res).as_posix()
-            except ValueError:
-                untracked_ev.append(f"L{lineno}: cited artifact outside repo root: {ref}")
-                continue
-            if not _git_is_tracked(root_res, rel):
+        if (
+            in_git
+            and (ext in _SCRIPT_EXTENSIONS or ext in _TEXT_LOG_EXTENSIONS)
+            and not _git_is_tracked(root_res, rel)
+        ):
+            if pre_commit:
+                pending_commit_count += 1
+            else:
                 untracked_ev.append(f"L{lineno}: cited script/log is untracked in Git: {rel}")
                 continue
         ok_count += 1
@@ -1569,10 +1650,17 @@ def _check_cited_artifacts_exist(
             summary=f"{len(issues)} cited script/artifact issue(s) found.",
             evidence=tuple(issues[:12]),
         )
+    if pending_commit_count > 0:
+        summary = (
+            f"All {ok_count} cited script and artifact path(s) exist inside repository root "
+            f"({pending_commit_count} awaiting Git commit in --pre-commit mode)."
+        )
+    else:
+        summary = f"All {ok_count} cited script and artifact path(s) exist and are Git-tracked."
     return CheckResult(
         name="cited_artifacts_exist",
         status="pass",
-        summary=f"All {ok_count} cited script and artifact path(s) exist and are Git-tracked.",
+        summary=summary,
         evidence=(),
     )
 
@@ -2433,6 +2521,8 @@ def _check_evidence_mix_balance(
     report_text: str,
     tables: tuple[MarkdownTable, ...],
     cr_cfg: ReportConfig,
+    *,
+    repo_root: Path | None = None,
 ) -> CheckResult:
     external_count = 0
     measured_count = 0
@@ -2469,7 +2559,11 @@ def _check_evidence_mix_balance(
         if any(_NUMERIC_CELL_RE.search(cell) is not None for row in tbl.rows for cell in row):
             empirical_table_count += 1
 
-    cited_artifacts = _extract_cited_artifact_refs(report_text)
+    cited_artifacts = [
+        item
+        for item in _extract_cited_artifact_refs(report_text, repo_root=repo_root)
+        if not item[1].startswith(_UNCONTAINED_FILE_URI_PREFIX)
+    ]
     internal_count = empirical_table_count + len(cited_artifacts)
     total_units = external_count + internal_count
     external_share = (external_count / total_units) if total_units > 0 else 0.0
@@ -2673,12 +2767,45 @@ _HURDLE_CONTEXT_RE = re.compile(
     r"z_hurdle|z_crit|z_alpha|z_req|z_threshold|z_min)\b",
     re.IGNORECASE,
 )
-_NULL_OR_NEGATIVE_VERDICT_RE = re.compile(
-    r"(?:\b(?:(?<!not a )(?<!no )null (?:result|verdict|finding|outcome|effect)|"
+_STANDALONE_BASELINE_RETAINED_PAT = (
+    r"(?<!not )\bretain(?:ed|s)?\s+(?:the\s+)?baseline"
+    r"(?=\s*(?:$|[.,;:!?)\]]|\b(?:as|for|in|on|at|across|over|due|because|since|"
+    r"instead|given|until|after|and|or|so|but|rather|with|without)\b))|"
+    r"\b(?:the\s+)?baseline\s+(?:was\s+|is\s+)?retained\b"
+)
+_UNIVERSAL_HURDLE_NULL_RE = re.compile(
+    r"(?:\bneither\b[^.\n]{0,80}\b(?:clears?|cleared|exceeds?|exceeded|reaches?|reached|meets?|met|passes?|passed)\b[^.\n]{0,60}\b(?:hurdle|deflated|threshold)\b|"
+    r"\b(?:no|none\s+of\s+(?:the\s+)?)\s*(?:candidate|variant|model|arm|method|treatment|approach|config|configuration|patch|optimization|strategy|option)s?\b[^.\n]{0,60}\b(?:clears?|cleared|exceeds?|exceeded|reaches?|reached|meets?|met|passes?|passed)\b[^.\n]{0,60}\b(?:hurdle|deflated|threshold)\b|"
+    r"\b(?:both|all)\s+(?:candidate|variant|model|arm|method|treatment|approach|option)s?\b[^.\n]{0,60}"
+    r"(?:(?<!not )\bbelow\b[^.\n]{0,40}\bdeflated\s+(?:z[- ]?)?hurdle\b|"
+    r"\b(?:did not|do not|failed to|fail to)\s+(?:clear|exceed|reach|meet|pass|survive)\b[^.\n]{0,60}\b(?:hurdle|deflated)\b))",
+    re.IGNORECASE,
+)
+_Z_HURDLE_NULL_VERDICT_RE = re.compile(
+    r"(?:\bneither\b[^.\n]{0,80}\b(?:clears?|cleared|exceeds?|exceeded|reaches?|reached|meets?|met|passes?|passed)\b[^.\n]{0,60}\b(?:hurdle|deflated|threshold)\b|"
+    r"\b(?:did not|does not|do not|failed to|fails to|fail to)\s+(?:clear|exceed|reach|meet|pass|survive)\b[^.\n]{0,60}\b(?:hurdle|deflated)\b|"
+    r"(?<!not )\bbelow\b[^.\n]{0,40}\bdeflated\s+(?:z[- ]?)?hurdle\b|"
+    + _STANDALONE_BASELINE_RETAINED_PAT
+    + r")",
+    re.IGNORECASE,
+)
+_BELOW_HURDLE_MARKER_RE = re.compile(
+    r"(?:(?<!not )\bbelow\b[^.\n]{0,40}\b(?:deflated\s+)?(?:z[- ]?)?(?:hurdle|threshold|cutoff|critical)\b|"
+    r"\b(?:did not|does not|failed to|fails to)\s+(?:clear|exceed|reach|meet|pass|survive)\b[^.\n]{0,40}\b(?:hurdle|deflated|threshold|cutoff)\b|"
+    r"\bneither\b[^.\n]{0,60}\b(?:clears?|cleared|exceeds?|exceeded|reaches?|reached|meets?|met|passes?|passed)\b[^.\n]{0,40}\b(?:hurdle|deflated|threshold)\b|"
+    r"(?<!not )\b(?:under|short of)\b[^.\n]{0,30}\b(?:deflated\s+)?(?:z[- ]?)?(?:hurdle|threshold)\b|"
+    r"\bfails?\s+(?:the\s+)?(?:deflated\s+)?(?:z[- ]?)?hurdle\b|"
+    r"<\s*(?:deflated\s+)?(?:z[-_\s]?(?:hurdle|crit|alpha|req|threshold)|hurdle)\b)",
+    re.IGNORECASE,
+)
+_LT_NUM_RE = re.compile(r"<\s*([+-]?\d+(?:\.\d+)?)\b")
+_OVERALL_NULL_DECISION_RE = re.compile(
+    r"(?:"
+    + _STANDALONE_BASELINE_RETAINED_PAT
+    + r"|\b(?:(?<!not a )(?<!no )null (?:result|verdict|finding|outcome|effect)|"
     r"negative (?:result|verdict|finding|outcome)|"
     r"verdict\s*[:=-]\s*(?:no|null|negative|fail|failed|reject|rejected|falsified|inconclusive|not supported)|"
     r"(?<!null )hypothesis (?:was )?(?:rejected|falsified|not supported|refuted)|"
-    r"(?:did not|does not|failed to|fails to) (?:clear|exceed|reach|meet|pass|survive)\b|"
     r"no (?:statistically )?significant (?:improvement|gain|lift|effect|difference|reduction)|"
     r"not statistically significant|"
     r"insufficient evidence to (?:reject the null|claim|adopt|promote)|"
@@ -2686,10 +2813,58 @@ _NULL_OR_NEGATIVE_VERDICT_RE = re.compile(
     r"(?:^|\n)[ \t]*(?:no|null|negative)[ \t]*[:,])",
     re.IGNORECASE,
 )
+_NULL_OR_NEGATIVE_VERDICT_RE = re.compile(
+    r"(?:\b(?:(?<!not a )(?<!no )null (?:result|verdict|finding|outcome|effect)|"
+    r"negative (?:result|verdict|finding|outcome)|"
+    r"verdict\s*[:=-]\s*(?:no|null|negative|fail|failed|reject|rejected|falsified|inconclusive|not supported)|"
+    r"(?<!null )hypothesis (?:was )?(?:rejected|falsified|not supported|refuted)|"
+    r"(?:did not|does not|do not|failed to|fails to|fail to) (?:clear|exceed|reach|meet|pass|survive)\b|"
+    r"neither\b[^.\n]{0,80}\b(?:clears?|cleared|exceeds?|exceeded|reaches?|reached|meets?|met|passes?|passed)\b[^.\n]{0,60}\b(?:hurdle|deflated|threshold)\b|"
+    r"(?<!not )below\b[^.\n]{0,40}\bdeflated\s+(?:z[- ]?)?hurdle\b|"
+    r"no (?:statistically )?significant (?:improvement|gain|lift|effect|difference|reduction)|"
+    r"not statistically significant|"
+    r"insufficient evidence to (?:reject the null|claim|adopt|promote)|"
+    r"do not (?:adopt|promote|ship|deploy))\b|"
+    + _STANDALONE_BASELINE_RETAINED_PAT
+    + r"|(?:^|\n)[ \t]*(?:no|null|negative)[ \t]*[:,])",
+    re.IGNORECASE,
+)
 _AFFIRMATIVE_PRIMARY_VERDICT_RE = re.compile(
     r"(?:(?:^|\n)[ \t]*yes[ \t]*[:,]|"
     r"\bverdict\s*[:=-]\s*(?:yes|pass|passed|positive|confirmed|supported|adopt|adopted|promote|promoted|ship|deploy)\b)",
     re.IGNORECASE,
+)
+_ADOPTION_VERB_RE = re.compile(
+    r"\b(?:adopt|adopted|adopts|adopting|promote|promoted|promotes|promoting|"
+    r"ship|shipped|ships|shipping|deploy|deployed|deploys|deploying)\b",
+    re.IGNORECASE,
+)
+_PRENOMINAL_BASELINE_ADOPTION_SUFFIX_RE = re.compile(
+    r"^\s+(?:baseline|control|reference|legacy|prior|previous|existing|current|"
+    r"threshold|hurdle|methodology|protocol)\b",
+    re.IGNORECASE,
+)
+_ADOPTION_NEGATION_PREFIX_RE = re.compile(
+    r"(?:\b(?:do\s+not|does\s+not|did\s+not|will\s+not|should\s+not|cannot|can't|"
+    r"won't|don't|didn't|doesn't|shouldn't|not|never|no|neither|nor|without|"
+    r"reject(?:ed|s|ing)?|decline(?:d|s|ing)?|refuse(?:d|s|ing)?|avoid(?:ed|s|ing)?|"
+    r"defer(?:red|s|ring)?|withhold(?:s|ing)?|withheld|block(?:ed|s|ing)?|"
+    r"insufficient\s+evidence|fail(?:ed|s)?|unable|whether|before|prior\s+to|"
+    r"criteria\s+to|threshold\s+to|required\s+to|hurdle\s+to|gate\s+to)"
+    r"\b[^.,;:\n]{0,24})\s*$",
+    re.IGNORECASE,
+)
+_CONTRASTIVE_OVERRIDE_RE = re.compile(
+    r"(?:[;,.]\s*|\n\s*|\s+)(?:however|but|yet|nevertheless|nonetheless)\b[,:]?\s*",
+    re.IGNORECASE,
+)
+_SUBORDINATE_CONTRAST_CLAUSE_RE = re.compile(
+    r"(?<=[A-Za-z0-9)%\]])(?:\s*[,;]\s*|\s+)(?:whereas|while|whilst)\b[^.;\n]*",
+    re.IGNORECASE,
+)
+_NAMED_ARM_RE = re.compile(
+    r"\b(?i:candidate|variant|model|arm|method|treatment|option|config|patch|policy)\s+"
+    r"(?:[A-Z](?:\d+)?\b|[vV]?\d+[A-Za-z]?\b)"
 )
 _PRIMARY_CONCLUSION_HEADING_RE = re.compile(
     r"^\s*(?:(?:final|overall|primary)\s+)?(?:verdict|conclusion|conclusions|decision|"
@@ -2786,12 +2961,32 @@ def _extract_disclosed_trial_counts(
     return counts
 
 
-def _extract_reported_z_stats(
+def _context_marks_below_hurdle(
+    context_text: str,
+    *,
+    header_mentions_hurdle: bool = False,
+) -> tuple[bool, float | None]:
+    """Check whether a prose line or table row explicitly marks its z-statistic below the deflated hurdle."""
+    if _BELOW_HURDLE_MARKER_RE.search(context_text) is not None:
+        return True, None
+    if header_mentions_hurdle or _HURDLE_CONTEXT_RE.search(context_text) is not None:
+        m_lt = _LT_NUM_RE.search(context_text)
+        if m_lt is not None:
+            try:
+                return True, float(m_lt.group(1))
+            except ValueError:
+                pass
+    return False, None
+
+
+def _extract_reported_z_entries(
     cleaned_report: str,
     tables: tuple[MarkdownTable, ...],
-) -> list[float]:
-    stats: list[float] = []
+) -> list[tuple[float, bool, float | None]]:
+    """Extract (z_value, marked_below_hurdle, comparison_bound) entries from prose and tables."""
+    entries: list[tuple[float, bool, float | None]] = []
     for line in cleaned_report.splitlines():
+        marked_below, cmp_bound = _context_marks_below_hurdle(line)
         for match in _Z_STAT_PROSE_RE.finditer(line):
             start = match.start()
             # Inspect the current clause preceding the match for hurdle/threshold labels.
@@ -2804,11 +2999,12 @@ def _extract_reported_z_stats(
             if _HURDLE_CONTEXT_RE.search(prefix) is not None:
                 continue
             try:
-                stats.append(float(match.group(1)))
+                entries.append((float(match.group(1)), marked_below, cmp_bound))
             except ValueError:
                 continue
 
     for tbl in tables:
+        header_mentions_hurdle = any(_HURDLE_CONTEXT_RE.search(h) is not None for h in tbl.headers)
         z_cols: list[int] = []
         for c_idx, header in enumerate(tbl.headers):
             clean_h = header.strip(" `*_")
@@ -2817,12 +3013,17 @@ def _extract_reported_z_stats(
             if _Z_STAT_HEADER_RE.match(clean_h) is not None:
                 z_cols.append(c_idx)
         for row in tbl.rows:
+            row_text = " | ".join(row)
+            marked_below, cmp_bound = _context_marks_below_hurdle(
+                row_text,
+                header_mentions_hurdle=header_mentions_hurdle,
+            )
             for c_idx in z_cols:
                 if c_idx < len(row):
                     m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", row[c_idx])
                     if m_num is not None:
                         try:
-                            stats.append(float(m_num.group(1)))
+                            entries.append((float(m_num.group(1)), marked_below, cmp_bound))
                         except ValueError:
                             continue
             if len(row) >= 2:
@@ -2834,15 +3035,93 @@ def _extract_reported_z_stats(
                     m_num = re.search(r"([+-]?\d+(?:\.\d+)?)", row[1])
                     if m_num is not None:
                         try:
-                            stats.append(float(m_num.group(1)))
+                            entries.append((float(m_num.group(1)), marked_below, cmp_bound))
                         except ValueError:
                             continue
-    return stats
+    return entries
+
+
+def _extract_reported_z_stats(
+    cleaned_report: str,
+    tables: tuple[MarkdownTable, ...],
+) -> list[float]:
+    return [val for val, _, _ in _extract_reported_z_entries(cleaned_report, tables)]
 
 
 def _normalize_verdict_spaces(text: str) -> str:
     lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
     return "\n".join(ln for ln in lines if ln)
+
+
+def _has_unnegated_adoption_claim(text: str) -> bool:
+    for m in _ADOPTION_VERB_RE.finditer(text):
+        if (
+            m.group(0).lower() in ("deployed", "shipped", "adopted", "promoted")
+            and _PRENOMINAL_BASELINE_ADOPTION_SUFFIX_RE.match(text[m.end() :]) is not None
+        ):
+            continue
+        start = m.start()
+        clause_start = max(
+            text.rfind(".", 0, start),
+            text.rfind(",", 0, start),
+            text.rfind(";", 0, start),
+            text.rfind(":", 0, start),
+            text.rfind("\n", 0, start),
+        )
+        prefix = text[clause_start + 1 : start]
+        if _ADOPTION_NEGATION_PREFIX_RE.search(prefix) is None:
+            return True
+    return False
+
+
+def _section_declares_null_verdict(norm_text: str) -> bool | None:
+    """Classify a primary verdict section as explicit null/compound-null-z (True), affirmative-only (False), or neutral (None)."""
+    if not norm_text:
+        return None
+    if _has_unnegated_adoption_claim(norm_text):
+        return False
+
+    named_arms = {m.group(0).lower() for m in _NAMED_ARM_RE.finditer(norm_text)}
+    multi_arm_context = len(named_arms) >= 2
+
+    if _AFFIRMATIVE_PRIMARY_VERDICT_RE.search(norm_text) is not None:
+        contrast = _CONTRASTIVE_OVERRIDE_RE.search(norm_text)
+        if contrast is None:
+            return False
+        pre_contrast = norm_text[: contrast.start()]
+        post_contrast = norm_text[contrast.end() :]
+        post_primary = _SUBORDINATE_CONTRAST_CLAUSE_RE.sub("", post_contrast)
+        pre_arms = {m.group(0).lower() for m in _NAMED_ARM_RE.finditer(pre_contrast)}
+        post_arms = {m.group(0).lower() for m in _NAMED_ARM_RE.finditer(post_contrast)}
+        has_post_overall = _OVERALL_NULL_DECISION_RE.search(post_primary) is not None
+        if pre_arms and (pre_arms - post_arms) and not has_post_overall:
+            return False
+        if _UNIVERSAL_HURDLE_NULL_RE.search(post_primary) is not None:
+            return True
+        return (
+            not multi_arm_context
+            and _Z_HURDLE_NULL_VERDICT_RE.search(post_primary) is not None
+            and has_post_overall
+        )
+
+    primary_text = _SUBORDINATE_CONTRAST_CLAUSE_RE.sub("", norm_text)
+    if _UNIVERSAL_HURDLE_NULL_RE.search(primary_text) is not None:
+        return True
+    if _OVERALL_NULL_DECISION_RE.search(primary_text) is not None:
+        return True
+
+    has_hurdle_null = (
+        _Z_HURDLE_NULL_VERDICT_RE.search(primary_text) is not None
+        or _NULL_OR_NEGATIVE_VERDICT_RE.search(primary_text) is not None
+    )
+    if has_hurdle_null:
+        return not multi_arm_context
+    if multi_arm_context and (
+        _Z_HURDLE_NULL_VERDICT_RE.search(norm_text) is not None
+        or _NULL_OR_NEGATIVE_VERDICT_RE.search(norm_text) is not None
+    ):
+        return False
+    return None
 
 
 def _has_primary_null_verdict(sections: tuple[MarkdownSection, ...]) -> bool:
@@ -2861,21 +3140,16 @@ def _has_primary_null_verdict(sections: tuple[MarkdownSection, ...]) -> bool:
             break
 
     opening_norm = _normalize_verdict_spaces("\n".join(opening_parts))
-    if opening_norm:
-        if _AFFIRMATIVE_PRIMARY_VERDICT_RE.search(opening_norm) is not None:
-            return False
-        if _NULL_OR_NEGATIVE_VERDICT_RE.search(opening_norm) is not None:
-            return True
+    opening_verdict = _section_declares_null_verdict(opening_norm)
+    if opening_verdict is not None:
+        return opening_verdict
 
     for sec in sections:
         if sec.heading and _PRIMARY_CONCLUSION_HEADING_RE.search(sec.heading):
             body_norm = _normalize_verdict_spaces(strip_fenced_code_blocks(sec.body))
-            if not body_norm:
-                continue
-            if _AFFIRMATIVE_PRIMARY_VERDICT_RE.search(body_norm) is not None:
-                return False
-            if _NULL_OR_NEGATIVE_VERDICT_RE.search(body_norm) is not None:
-                return True
+            sec_verdict = _section_declares_null_verdict(body_norm)
+            if sec_verdict is not None:
+                return sec_verdict
     return False
 
 
@@ -2940,7 +3214,8 @@ def _check_deflated_trial_hurdle(
     hurdle = compute_deflated_z_hurdle(resolved_k, cr_cfg.hurdle_alpha)
     max_disclosed = max(disclosed_counts) if disclosed_counts else 0
     k_disclosed_ok = max_disclosed >= resolved_k
-    z_values = _extract_reported_z_stats(cleaned_report, tables)
+    z_entries = _extract_reported_z_entries(cleaned_report, tables)
+    z_values = [val for val, _, _ in z_entries]
     best_z = max(z_values) if z_values else None
     has_null_verdict = _has_primary_null_verdict(sections)
     clears_hurdle = best_z is not None and best_z + 1e-9 >= hurdle
@@ -2961,11 +3236,25 @@ def _check_deflated_trial_hurdle(
             f"(config={cr_cfg.trial_count}, ledger={ledger_trial_count})."
         )
 
-    if ledger_max_z is not None and best_z is not None and best_z > ledger_max_z + 1e-6:
-        failures.append(
-            f"Reported test statistic z={best_z:.4f} exceeds maximum trial-ledger recorded "
-            f"z={ledger_max_z:.4f} (unsupported by ledger outcomes)."
-        )
+    if ledger_max_z is not None and z_entries:
+        unsupported_z: list[float] = []
+        for z_val, marked_below, cmp_bound in z_entries:
+            if z_val <= ledger_max_z + 1e-6:
+                continue
+            if (
+                has_null_verdict
+                and z_val + 1e-9 < hurdle
+                and marked_below
+                and (cmp_bound is None or cmp_bound + 1e-2 >= hurdle)
+            ):
+                continue
+            unsupported_z.append(z_val)
+        if unsupported_z:
+            max_unsupported = max(unsupported_z)
+            failures.append(
+                f"Reported test statistic z={max_unsupported:.4f} exceeds maximum trial-ledger recorded "
+                f"z={ledger_max_z:.4f} (unsupported by ledger outcomes)."
+            )
 
     if not has_null_verdict:
         if all_ledger_discarded:
@@ -3422,6 +3711,7 @@ def audit_report(
     manifest_path: Path | None = None,
     config: EpistemicConfig | None = None,
     strict_reader: bool | None = None,
+    pre_commit: bool = False,
 ) -> ReportAudit:
     """Run all 12 triaged preregistered experiment & report integrity checks."""
     resolved_brief = brief_path.resolve()
@@ -3466,25 +3756,35 @@ def audit_report(
     ledger_rows = read_trial_records(ledger_path)
     ledger_trial_count = _count_trials_from_rows(ledger_rows)
 
+    git_prereg_check = _check_git_preregistration_order(
+        resolved_root,
+        resolved_brief,
+        resolved_report,
+        resolved_logs,
+        manifest,
+        manifest_path=manifest_path,
+        ledger_rows=ledger_rows,
+        pre_commit=pre_commit,
+    )
+    allow_untracked_citations = pre_commit and git_prereg_check.status == "pass"
+
     checks_list: list[CheckResult] = [
         _check_answer_first(brief_text, report_text, sections, manifest),
         _check_evidence_grades(report_text, tables, manifest),
         _check_baseline_reproduced(brief_text, report_text, manifest),
-        _check_git_preregistration_order(
-            resolved_root,
-            resolved_brief,
-            resolved_report,
-            resolved_logs,
-            manifest,
-            manifest_path=manifest_path,
-            ledger_rows=ledger_rows,
-        ),
+        git_prereg_check,
         _check_paired_deltas_and_intervals(
             tables,
             sections,
             allow_unpaired_deltas=cr_cfg.allow_unpaired_deltas,
         ),
-        _check_cited_artifacts_exist(report_text, resolved_root, resolved_report, resolved_logs),
+        _check_cited_artifacts_exist(
+            report_text,
+            resolved_root,
+            resolved_report,
+            resolved_logs,
+            pre_commit=allow_untracked_citations,
+        ),
         _check_path_containment(
             resolved_root,
             resolved_brief,
@@ -3510,7 +3810,7 @@ def audit_report(
             start_ts,
             end_ts,
         ),
-        _check_evidence_mix_balance(report_text, tables, cr_cfg),
+        _check_evidence_mix_balance(report_text, tables, cr_cfg, repo_root=resolved_root),
         _check_paired_quantities_in_deltas(
             tables,
             sections,

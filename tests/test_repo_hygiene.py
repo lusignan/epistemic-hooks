@@ -204,7 +204,7 @@ class TestRepoHygiene(unittest.TestCase):
 
         pyproject = load_toml_text((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         plugin = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-        self.assertEqual(__version__, "0.3.0")
+        self.assertEqual(__version__, "0.3.1")
         self.assertEqual(pyproject["project"]["version"], __version__)
         self.assertEqual(plugin["version"], __version__)
 

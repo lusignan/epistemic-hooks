@@ -249,6 +249,29 @@ def _strip_line_col_suffix(ref: str) -> str:
     return base
 
 
+def decode_file_uri(raw_uri: str) -> str | None:
+    """Decode a file:// URI (with optional #fragment, ?query, :line[:col]) to a local path string."""
+    stripped = raw_uri.strip()
+    if not stripped.lower().startswith("file://"):
+        return None
+    ref = stripped.split("#", 1)[0].split("?", 1)[0].strip()
+    parsed = urlsplit(ref)
+    clean_path = _strip_line_col_suffix(parsed.path)
+    netloc = parsed.netloc
+    try:
+        if netloc and netloc.lower() != "localhost":
+            if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
+                local = url2pathname(f"/{netloc}{clean_path}")
+            else:
+                local = url2pathname(f"//{netloc}{clean_path}")
+        else:
+            local = url2pathname(clean_path)
+    except (OSError, ValueError):
+        return None
+    decoded = _strip_line_col_suffix(local)
+    return decoded if decoded else None
+
+
 def _looks_like_repo_path(
     token: str,
     ignored_schemes: Sequence[str] = DEFAULT_IGNORED_URI_SCHEMES,
@@ -297,22 +320,12 @@ def _resolve_repo_path_exists(
         return True
     is_file_uri = ref.lower().startswith("file://")
     if is_file_uri:
-        parsed = urlsplit(ref)
-        clean_path = _strip_line_col_suffix(parsed.path)
-        netloc = parsed.netloc
-        try:
-            if netloc and netloc.lower() != "localhost":
-                if len(netloc) == 2 and netloc[0].isalpha() and netloc[1] == ":":
-                    ref = url2pathname(f"/{netloc}{clean_path}")
-                else:
-                    ref = url2pathname(f"//{netloc}{clean_path}")
-            else:
-                ref = url2pathname(clean_path)
-        except (OSError, ValueError):
+        decoded = decode_file_uri(ref)
+        if decoded is None:
             return False
-        if not ref:
-            return False
-    ref = _strip_line_col_suffix(ref)
+        ref = decoded
+    else:
+        ref = _strip_line_col_suffix(ref)
 
     if is_file_uri and allow_external_file_uri:
         try:
