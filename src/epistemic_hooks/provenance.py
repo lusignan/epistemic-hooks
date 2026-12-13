@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import re
 import shlex
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -12,6 +14,7 @@ from typing import Any, Literal
 from .config import EpistemicConfig, matches_governed_doc
 from .transcript import (
     TranscriptSnapshot,
+    register_transcript_cache_clear_hook,
     strip_fenced_code_blocks,
     strip_inline_code_spans,
     strip_thinking_blocks,
@@ -1111,6 +1114,94 @@ def _command_contains_figure(command: str, figure: str) -> bool:
     return False
 
 
+_LINEAGE_SNAPSHOT_CACHE_MAX = 8
+_LINEAGE_RECORDS_CACHE_MAX = 16
+_SnapshotLineageEntry = tuple[
+    tuple[Any, ...],
+    tuple[str, ...],
+    str,
+    tuple[tuple[str, str], ...],
+    tuple[str, ...],
+    Any,
+]
+_SNAPSHOT_LINEAGE_CACHE: OrderedDict[tuple[int, int, int], _SnapshotLineageEntry] = OrderedDict()
+_RECORDS_LINEAGE_CACHE: OrderedDict[bytes, Any] = OrderedDict()
+
+
+def clear_lineage_cache() -> None:
+    """Clear cached ScopedValueLineage indexes derived from transcript evidence."""
+    _SNAPSHOT_LINEAGE_CACHE.clear()
+    _RECORDS_LINEAGE_CACHE.clear()
+
+
+register_transcript_cache_clear_hook(clear_lineage_cache)
+
+
+def _records_digest(records: Sequence[tuple[str, str]]) -> bytes:
+    """Compute a length-prefixed SHA-256 fingerprint over ordered (command, output) records."""
+    hasher = hashlib.sha256()
+    hasher.update(f"{len(records)}:".encode("ascii"))
+    for cmd, out in records:
+        cb = cmd.encode("utf-8", errors="surrogatepass")
+        ob = out.encode("utf-8", errors="surrogatepass")
+        hasher.update(f"{len(cb)}:{len(ob)}:".encode("ascii"))
+        hasher.update(cb)
+        hasher.update(ob)
+    return hasher.digest()
+
+
+def _get_records_lineage(records: Sequence[tuple[str, str]]) -> Any:
+    """Return a cached ScopedValueLineage instance keyed by exact record content SHA-256."""
+    from .value_lineage import ScopedValueLineage
+
+    digest = _records_digest(records)
+    cached = _RECORDS_LINEAGE_CACHE.get(digest)
+    if cached is not None:
+        _RECORDS_LINEAGE_CACHE.move_to_end(digest)
+        return cached
+    lineage = ScopedValueLineage(records)
+    _RECORDS_LINEAGE_CACHE[digest] = lineage
+    while len(_RECORDS_LINEAGE_CACHE) > _LINEAGE_RECORDS_CACHE_MAX:
+        _RECORDS_LINEAGE_CACHE.popitem(last=False)
+    return lineage
+
+
+def _get_snapshot_lineage(
+    snapshot: TranscriptSnapshot,
+) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...], Any]:
+    """Return cached (base_records, unique_commands, ScopedValueLineage | None) for a snapshot."""
+    entries = snapshot.evidence_entries
+    blobs = snapshot.evidence_blobs
+    joined = snapshot.evidence_joined
+    key = (id(entries), id(blobs), id(joined))
+    cached = _SNAPSHOT_LINEAGE_CACHE.get(key)
+    if (
+        cached is not None
+        and cached[0] is entries
+        and cached[1] is blobs
+        and cached[2] is joined
+    ):
+        _SNAPSHOT_LINEAGE_CACHE.move_to_end(key)
+        return cached[3], cached[4], cached[5]
+
+    base_records = tuple(_evidence_records(snapshot))
+    unique_commands = tuple(
+        dict.fromkeys(entry.command for entry in entries if entry.command)
+    )
+    lineage = _get_records_lineage(base_records) if base_records else None
+    _SNAPSHOT_LINEAGE_CACHE[key] = (
+        entries,
+        blobs,
+        joined,
+        base_records,
+        unique_commands,
+        lineage,
+    )
+    while len(_SNAPSHOT_LINEAGE_CACHE) > _LINEAGE_SNAPSHOT_CACHE_MAX:
+        _SNAPSHOT_LINEAGE_CACHE.popitem(last=False)
+    return base_records, unique_commands, lineage
+
+
 def _evidence_records(
     snapshot: TranscriptSnapshot,
     *,
@@ -1135,12 +1226,18 @@ def _evidence_records(
 
 def figure_in_evidence(figure: str, snapshot: TranscriptSnapshot) -> bool:
     """Return True if figure appears in genuine non-laundered tool output evidence."""
-    from .value_lineage import ScopedValueLineage
-
-    records = _evidence_records(snapshot, figure=figure)
-    if not records:
+    base_records, unique_commands, base_lineage = _get_snapshot_lineage(snapshot)
+    if not base_records or base_lineage is None:
         return False
-    if ScopedValueLineage(records).check_figure(figure).verified:
+    if unique_commands and any(_command_contains_figure(cmd, figure) for cmd in unique_commands):
+        records: Sequence[tuple[str, str]] = _evidence_records(snapshot, figure=figure)
+        if not records:
+            return False
+        lineage = _get_records_lineage(records)
+    else:
+        records = base_records
+        lineage = base_lineage
+    if lineage.check_figure(figure).verified:
         return True
     variants = _figure_variants(figure)
     return any(
@@ -1207,13 +1304,11 @@ def check_numeric_provenance(
     ]
     unverified: list[str] = []
     if to_check:
-        from .value_lineage import ScopedValueLineage
-
-        base_records = _evidence_records(snapshot)
-        if not base_records:
+        base_records, unique_commands, base_lineage = _get_snapshot_lineage(snapshot)
+        if not base_records or base_lineage is None:
             unverified.extend(to_check)
         else:
-            report = ScopedValueLineage(base_records).verify_report(
+            report = base_lineage.verify_report(
                 intent.added_text,
                 figures=to_check,
             )
@@ -1221,14 +1316,13 @@ def check_numeric_provenance(
                 if not verdict.verified:
                     unverified.append(fig)
                     continue
-                if snapshot.evidence_entries and any(
-                    entry.command and _command_contains_figure(entry.command, fig)
-                    for entry in snapshot.evidence_entries
+                if unique_commands and any(
+                    _command_contains_figure(cmd, fig) for cmd in unique_commands
                 ):
                     scoped = _evidence_records(snapshot, figure=fig)
                     if (
                         not scoped
-                        or not ScopedValueLineage(scoped)
+                        or not _get_records_lineage(scoped)
                         .verify_report(intent.added_text, figures=(fig,))
                         .verdicts[0]
                         .verified

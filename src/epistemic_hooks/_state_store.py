@@ -1,18 +1,28 @@
 """Authenticated atomic JSON state store reusing epistemic-hooks vault key and atomic writer."""
 from __future__ import annotations
 
-import fcntl
+import contextlib
 import hashlib
 import hmac
 import json
 import math
 import os
+import sys
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
 
 from .adapters import _atomic_write_json, _load_or_create_vault_key, _load_vault_key
+
+_fcntl: Any = None
+if sys.platform != "win32":
+    try:
+        import fcntl as _imported_fcntl
+
+        _fcntl = _imported_fcntl
+    except ImportError:
+        _fcntl = None
 
 __all__ = [
     "LoopIntegrityError",
@@ -106,6 +116,29 @@ def _verify_envelope(raw: Any, key: bytes, filename: str) -> dict[str, Any]:
     return raw["payload"]
 
 
+def _lock_file(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_EX)
+
+
+def _unlock_file(fd: int) -> None:
+    if _fcntl is not None:
+        _fcntl.flock(fd, _fcntl.LOCK_UN)
+
+
+def _chmod_if_posix(path: Path, mode: int) -> None:
+    if os.name == "posix":
+        with contextlib.suppress(OSError):
+            os.chmod(path, mode)
+
+
+def _fchmod_if_posix(fd: int, mode: int) -> None:
+    fchmod = getattr(os, "fchmod", None)
+    if os.name == "posix" and fchmod is not None:
+        with contextlib.suppress(OSError):
+            fchmod(fd, mode)
+
+
 def transact_state(
     workspace: Path | str,
     fn: Callable[[dict[str, Any]], _T],
@@ -133,12 +166,12 @@ def transact_state(
     for candidate in (lock_path, store_path):
         if candidate.is_symlink() or (candidate.exists() and not candidate.is_file()):
             raise LoopIntegrityError("Invalid state path")
-    os.chmod(sdir, 0o700)
+    _chmod_if_posix(sdir, 0o700)
 
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | _O_NOFOLLOW, 0o600)
     try:
-        os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        _fchmod_if_posix(fd, 0o600)
+        _lock_file(fd)
         exists = store_path.exists()
         if exists:
             key = _load_vault_key()
@@ -168,11 +201,13 @@ def transact_state(
                 "hmac_sha256": mac,
             }
             _atomic_write_json(store_path, envelope)
-            os.chmod(store_path, 0o600)
+            _chmod_if_posix(store_path, 0o600)
         return result
     finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+        try:
+            _unlock_file(fd)
+        finally:
+            os.close(fd)
 
 
 def read_state(

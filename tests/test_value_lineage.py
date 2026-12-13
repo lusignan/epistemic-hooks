@@ -16,7 +16,11 @@ from epistemic_hooks.provenance import (  # noqa: E402
     check_numeric_provenance,
     figure_in_evidence,
 )
-from epistemic_hooks.transcript import ToolEvidence, TranscriptSnapshot  # noqa: E402
+from epistemic_hooks.transcript import (  # noqa: E402
+    ToolEvidence,
+    TranscriptSnapshot,
+    clear_transcript_cache,
+)
 from epistemic_hooks.value_lineage import ScopedValueLineage  # noqa: E402
 
 
@@ -81,6 +85,9 @@ class TestScopedValueLineage(unittest.TestCase):
         self.assertTrue(ls.is_untrusted_inline_command("echo 0.9123"))
         self.assertTrue(ls.is_untrusted_inline_command('python3 -c "print(0.9123)"'))
         self.assertTrue(ls.is_untrusted_inline_command('bash -c "printf 0.9123"'))
+        self.assertTrue(ls.is_untrusted_inline_command(r'"C:\Python313\python.exe" -c "print(0.9123)"'))
+        self.assertTrue(ls.is_untrusted_inline_command(r'"C:\Program Files\Git\usr\bin\echo.exe" 0.9123'))
+        self.assertFalse(ls.is_untrusted_inline_command(r'"C:\Python313\python.exe" eval.py --split test'))
         self.assertFalse(ls.is_untrusted_inline_command("python3 eval.py --split test"))
 
         records = [
@@ -148,6 +155,41 @@ class TestScopedValueLineage(unittest.TestCase):
         )
         ok_res = check_numeric_provenance(ok_intent, snap, cfg)
         self.assertEqual(ok_res.action, "allow", msg=ok_res.reason)
+
+    def test_lineage_cache_isolates_distinct_snapshots_and_resets_with_transcript_cache(self) -> None:
+        clear_transcript_cache()
+        cfg = EpistemicConfig(provenance_mode="strict")
+        snap_a = TranscriptSnapshot(
+            path="a.jsonl",
+            evidence_blobs=(),
+            current_turn_assistant_texts=(),
+            current_turn_tool_calls=(),
+            evidence_entries=(
+                ToolEvidence(output="roc_auc=0.8123", tool_name="Bash", command="python3 eval.py"),
+            ),
+        )
+        snap_b = TranscriptSnapshot(
+            path="a.jsonl",
+            evidence_blobs=(),
+            current_turn_assistant_texts=(),
+            current_turn_tool_calls=(),
+            evidence_entries=(
+                ToolEvidence(output="roc_auc=0.9234", tool_name="Bash", command="python3 eval.py"),
+            ),
+        )
+        intent_a = DocumentWriteIntent(
+            target_path="REPORT.md",
+            old_text="",
+            added_text="Test ROC-AUC = 0.8123.\n",
+            full_candidate_text="Test ROC-AUC = 0.8123.\n",
+        )
+        self.assertEqual(check_numeric_provenance(intent_a, snap_a, cfg).action, "allow")
+        self.assertEqual(check_numeric_provenance(intent_a, snap_a, cfg).action, "allow")
+        self.assertEqual(check_numeric_provenance(intent_a, snap_b, cfg).action, "deny")
+        self.assertTrue(figure_in_evidence("0.9234", snap_b))
+        self.assertFalse(figure_in_evidence("0.8123", snap_b))
+        clear_transcript_cache()
+        self.assertEqual(check_numeric_provenance(intent_a, snap_a, cfg).action, "allow")
 
 
 if __name__ == "__main__":

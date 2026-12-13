@@ -222,24 +222,22 @@ class TestScientificLoop(_VaultIsolatedCase):
             ws, sd = Path(td) / "ws", Path(td) / "loop"
             ws.mkdir()
             _open_std_case(ws, "t1", sd=sd)
-            self.assertEqual(stat.S_IMODE(sd.stat().st_mode), 0o700)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(sd.stat().st_mode), 0o700)
             self.assertFalse((sd / "state_hmac.key").exists())
             self.assertTrue(self._key_path.is_file())
-            self.assertEqual(stat.S_IMODE(self._key_path.stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(self._key_path.stat().st_mode), 0o600)
 
             store_p = sd / "loop_store.json"
-            self.assertEqual(stat.S_IMODE(store_p.stat().st_mode), 0o600)
+            if os.name == "posix":
+                self.assertEqual(stat.S_IMODE(store_p.stat().st_mode), 0o600)
             raw = json.loads(store_p.read_text(encoding="utf-8"))
             self.assertEqual(set(raw), {"schema", "store", "payload", "hmac_sha256"})
             raw["payload"]["cases"]["t1"]["hurdle"] = 0.0
             store_p.write_text(json.dumps(raw), encoding="utf-8")
             with self.assertRaises(sl.LoopIntegrityError):
                 read_state(ws, env_var="EPISTEMIC_LOOP_DIR", subdir="loop", filename="loop_store.json", state_dir=sd)
-
-            sym = Path(td) / "sym_loop"
-            sym.symlink_to(sd)
-            with self.assertRaises(sl.LoopIntegrityError):
-                read_state(ws, env_var="EPISTEMIC_LOOP_DIR", subdir="loop", filename="loop_store.json", state_dir=sym)
 
             # Verify only EPISTEMIC_* env vars resolve state_dir, never EUTECTIC_*.
             prev_ep = os.environ.pop("EPISTEMIC_LOOP_DIR", None)
@@ -262,6 +260,14 @@ class TestScientificLoop(_VaultIsolatedCase):
                     os.environ.pop("EUTECTIC_LOOP_DIR", None)
                 else:
                     os.environ["EUTECTIC_LOOP_DIR"] = prev_eu
+
+            sym = Path(td) / "sym_loop"
+            try:
+                sym.symlink_to(sd, target_is_directory=True)
+            except OSError:
+                self.skipTest("Symlink creation requires elevated privileges on this platform")
+            with self.assertRaises(sl.LoopIntegrityError):
+                read_state(ws, env_var="EPISTEMIC_LOOP_DIR", subdir="loop", filename="loop_store.json", state_dir=sym)
 
     def test_custom_configured_trial_ledger_and_missing_vault_key(self) -> None:
         with tempfile.TemporaryDirectory() as td:
