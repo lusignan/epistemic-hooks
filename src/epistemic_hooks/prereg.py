@@ -1,6 +1,7 @@
 """Standalone Git-preregistered experiment & report validator (check-report)."""
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import hashlib
 import json
@@ -9,6 +10,9 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -296,7 +300,26 @@ class ReportAudit:
 
 _MAX_EVIDENCE_SCAN_BYTES: int = 2 * 1024 * 1024
 _MAX_BRIEF_HASH_BYTES: int = 2 * 1024 * 1024
-_MAX_DISCOVERED_BRIEFS: int = 64
+_MAX_DISCOVERED_BRIEFS: int = 512
+_BRIEF_HASH_CACHE_MAX: int = 2048
+_CMD_PREVIEW_MAX_CHARS: int = 200
+_BRIEF_HASH_CACHE: OrderedDict[tuple[str, int, int], tuple[str, str]] = OrderedDict()
+
+_CMD_REDACT_ENV_RE = re.compile(
+    r"(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|AUTH|CREDENTIAL|PRIVATE_KEY|COOKIE)[A-Z0-9_]*)="
+    r"('[^']*'|\"[^\"]*\"|\S+)"
+)
+_CMD_REDACT_FLAG_RE = re.compile(
+    r"(?i)(--(?:api[-_]?key|access[-_]?token|auth[-_]?token|token|secret|password|passwd|bearer|client[-_]?secret))"
+    r"(?:=(\S+)|\s+('[^']*'|\"[^\"]*\"|\S+))"
+)
+_CMD_REDACT_BEARER_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_CMD_REDACT_URL_CRED_RE = re.compile(r"(https?://)([^/\s:@]+:[^/\s@]+)@")
+_CMD_REDACT_PROVIDER_KEY_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{16,}|xox[baprs]-[A-Za-z0-9-]{10,})\b"
+)
+
 _BRIEF_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
     {
         ".git",
@@ -312,6 +335,11 @@ _BRIEF_SCAN_SKIP_DIRS: frozenset[str] = frozenset(
         ".agents",
     }
 )
+
+
+def clear_brief_hash_cache() -> None:
+    """Clear the in-process stat-keyed brief hash cache."""
+    _BRIEF_HASH_CACHE.clear()
 
 
 def _lock_file(fd: int) -> None:
@@ -334,10 +362,60 @@ def compute_git_blob_sha(data: bytes) -> str:
     return hashlib.sha1(header + data).hexdigest()
 
 
+def _compute_file_hashes_with_stat(resolved_path: Path, st: os.stat_result) -> tuple[str, str]:
+    cache_key = (str(resolved_path), st.st_mtime_ns, st.st_size)
+    cached = _BRIEF_HASH_CACHE.get(cache_key)
+    if cached is not None:
+        _BRIEF_HASH_CACHE.move_to_end(cache_key)
+        return cached
+    data = resolved_path.read_bytes()
+    digest = (hashlib.sha256(data).hexdigest(), compute_git_blob_sha(data))
+    _BRIEF_HASH_CACHE[cache_key] = digest
+    while len(_BRIEF_HASH_CACHE) > _BRIEF_HASH_CACHE_MAX:
+        _BRIEF_HASH_CACHE.popitem(last=False)
+    return digest
+
+
 def compute_file_hashes(path: Path) -> tuple[str, str]:
-    """Return (sha256_hex, git_blob_sha1_hex) for a file on disk."""
-    data = path.read_bytes()
-    return hashlib.sha256(data).hexdigest(), compute_git_blob_sha(data)
+    """Return (sha256_hex, git_blob_sha1_hex) for a file on disk using an in-process stat cache."""
+    resolved = Path(os.path.realpath(str(path)))
+    st = resolved.stat()
+    return _compute_file_hashes_with_stat(resolved, st)
+
+
+def _normalize_brief_hash_map(raw_map: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for rel, entry in sorted(raw_map.items()):
+        if isinstance(entry, Mapping):
+            out[str(rel)] = {
+                "sha256": str(entry.get("sha256") or ""),
+                "git_blob": str(entry.get("git_blob") or ""),
+            }
+    return out
+
+
+def compute_brief_manifest_sha256(brief_hashes: Mapping[str, Mapping[str, str]]) -> str:
+    """Compute canonical SHA-256 digest over a brief_hashes mapping."""
+    canonical = _normalize_brief_hash_map(brief_hashes)
+    raw = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _format_cmd_preview(cmd: str, max_len: int = _CMD_PREVIEW_MAX_CHARS) -> str:
+    """Return a whitespace-normalized, secret-redacted command preview bounded to max_len chars."""
+    if not cmd or not cmd.strip():
+        return ""
+    collapsed = " ".join(cmd.split())
+    redacted = _CMD_REDACT_URL_CRED_RE.sub(r"\1<REDACTED>@", collapsed)
+    redacted = _CMD_REDACT_ENV_RE.sub(r"\1=<REDACTED>", redacted)
+    redacted = _CMD_REDACT_FLAG_RE.sub(r"\1=<REDACTED>", redacted)
+    redacted = _CMD_REDACT_BEARER_RE.sub(r"\1<REDACTED>", redacted)
+    redacted = _CMD_REDACT_PROVIDER_KEY_RE.sub("<REDACTED>", redacted)
+    if len(redacted) <= max_len:
+        return redacted
+    if max_len <= 3:
+        return redacted[:max_len]
+    return redacted[: max_len - 3].rstrip() + "..."
 
 
 def discover_prereg_brief_hashes(
@@ -348,6 +426,10 @@ def discover_prereg_brief_hashes(
 ) -> tuple[dict[str, dict[str, str]], str]:
     """Discover live preregistration brief files under workspace_root and hash their contents.
 
+    Prioritizes command-referenced directories, active ``experiments/**`` paths, and newest
+    ``mtime_ns`` descending up to ``_MAX_DISCOVERED_BRIEFS`` (512), using pure-Python
+    ``hashlib`` with an in-process ``(abs_path, mtime_ns, size)`` cache (0 git subprocesses).
+
     Returns (brief_hashes_by_rel_posix, primary_brief_rel_posix).
     """
     hashes: dict[str, dict[str, str]] = {}
@@ -356,12 +438,15 @@ def discover_prereg_brief_hashes(
     except OSError:
         return hashes, ""
 
-    def _hash_candidate(fpath: Path) -> str:
+    norm_cmd = cmd.replace("\\", "/") if cmd else ""
+
+    def _hash_explicit(fpath: Path) -> str:
         try:
             f_res = Path(os.path.realpath(str(fpath)))
-            if not f_res.is_file() or f_res.stat().st_size > _MAX_BRIEF_HASH_BYTES:
+            st = f_res.stat()
+            if not f_res.is_file() or st.st_size > _MAX_BRIEF_HASH_BYTES:
                 return ""
-            sha256_hex, blob_hex = compute_file_hashes(f_res)
+            sha256_hex, blob_hex = _compute_file_hashes_with_stat(f_res, st)
         except OSError:
             return ""
         try:
@@ -374,36 +459,65 @@ def discover_prereg_brief_hashes(
     explicit_rel = ""
     if explicit_brief is not None:
         exp_p = explicit_brief if explicit_brief.is_absolute() else (root_res / explicit_brief)
-        explicit_rel = _hash_candidate(exp_p)
+        explicit_rel = _hash_explicit(exp_p)
 
     if root_res.is_dir():
-        discovered = 0
+        candidates: list[tuple[int, int, int, str, Path, os.stat_result]] = []
+        seen_rels: set[str] = {explicit_rel} if explicit_rel else set()
         for dirpath, dirnames, filenames in os.walk(root_res):
             dirnames[:] = sorted(d for d in dirnames if d not in _BRIEF_SCAN_SKIP_DIRS)
             cur_dir = Path(dirpath)
-            for fname in sorted(filenames):
-                if discovered >= _MAX_DISCOVERED_BRIEFS:
-                    break
+            for fname in filenames:
                 if not _matches_any_glob(fname, _DEFAULT_REGISTRATION_PATTERNS):
                     continue
                 if Path(fname).suffix.lower() in _SCRIPT_EXTENSIONS:
                     continue
-                rel = _hash_candidate(cur_dir / fname)
-                if rel:
-                    discovered += 1
-            if discovered >= _MAX_DISCOVERED_BRIEFS:
-                break
+                fpath = cur_dir / fname
+                try:
+                    f_res = Path(os.path.realpath(str(fpath)))
+                    st = f_res.stat()
+                    if not f_res.is_file() or st.st_size > _MAX_BRIEF_HASH_BYTES:
+                        continue
+                except OSError:
+                    continue
+                try:
+                    rel = f_res.relative_to(root_res).as_posix()
+                except ValueError:
+                    rel = f_res.name
+                if rel in seen_rels:
+                    continue
+                seen_rels.add(rel)
+                parent_dir = Path(rel).parent.as_posix()
+                cmd_hit = (
+                    0
+                    if (norm_cmd and parent_dir and parent_dir != "." and parent_dir in norm_cmd)
+                    else 1
+                )
+                in_experiments = (
+                    0 if (rel.startswith("experiments/") or "/experiments/" in rel) else 1
+                )
+                candidates.append((cmd_hit, in_experiments, -st.st_mtime_ns, rel, f_res, st))
 
-    if explicit_rel:
-        return hashes, explicit_rel
-    if len(hashes) == 1:
-        return hashes, next(iter(hashes))
-    if hashes and cmd:
-        for rel in sorted(hashes):
+        candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+        remaining_slots = max(0, _MAX_DISCOVERED_BRIEFS - len(hashes))
+        for _cmd_hit, _in_exp, _neg_mtime, rel, f_res, st in candidates[:remaining_slots]:
+            try:
+                sha256_hex, blob_hex = _compute_file_hashes_with_stat(f_res, st)
+            except OSError:
+                continue
+            hashes[rel] = {"sha256": sha256_hex, "git_blob": blob_hex}
+
+    sorted_hashes = dict(sorted(hashes.items()))
+    if explicit_rel and explicit_rel in sorted_hashes:
+        return sorted_hashes, explicit_rel
+    if len(sorted_hashes) == 1:
+        return sorted_hashes, next(iter(sorted_hashes))
+    if sorted_hashes and norm_cmd:
+        for rel in sorted(sorted_hashes):
             parent_dir = Path(rel).parent.as_posix()
-            if parent_dir and parent_dir != "." and parent_dir in cmd.replace("\\", "/"):
-                return hashes, rel
-    return hashes, sorted(hashes)[0] if hashes else ""
+            if parent_dir and parent_dir != "." and parent_dir in norm_cmd:
+                return sorted_hashes, rel
+    return sorted_hashes, sorted(sorted_hashes)[0] if sorted_hashes else ""
 
 
 def _parse_trial_rows_from_bytes(raw: bytes) -> list[dict[str, Any]]:
@@ -421,7 +535,110 @@ def _parse_trial_rows_from_bytes(raw: bytes) -> list[dict[str, Any]]:
     return rows
 
 
-def _count_trials_from_rows(rows: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
+def reconstruct_trial_brief_hashes(
+    rows: Sequence[Mapping[str, Any]],
+) -> list[dict[str, dict[str, str]] | None]:
+    """Reconstruct the full brief_hashes mapping for every row in a trial ledger.
+
+    Transparently resolves full keyframe rows, ``brief_hashes_unchanged`` rows, and
+    ``brief_hashes_delta`` rows. Rows without a brief snapshot yield ``None``.
+    """
+    out: list[dict[str, dict[str, str]] | None] = []
+    prev_map: dict[str, dict[str, str]] | None = None
+    for row in rows:
+        raw_full = row.get("brief_hashes")
+        if isinstance(raw_full, Mapping):
+            cur = _normalize_brief_hash_map(raw_full)
+            prev_map = cur
+            out.append({k: dict(v) for k, v in cur.items()})
+            continue
+
+        raw_delta = row.get("brief_hashes_delta")
+        if isinstance(raw_delta, Mapping):
+            cur = {k: dict(v) for k, v in (prev_map or {}).items()}
+            removed = raw_delta.get("removed")
+            if isinstance(removed, list):
+                for rem_key in removed:
+                    cur.pop(str(rem_key), None)
+            added = raw_delta.get("added_or_changed")
+            if not isinstance(added, Mapping):
+                added = raw_delta.get("changed_or_added")
+            if isinstance(added, Mapping):
+                for rel, entry in added.items():
+                    if entry is None:
+                        cur.pop(str(rel), None)
+                    elif isinstance(entry, Mapping):
+                        cur[str(rel)] = {
+                            "sha256": str(entry.get("sha256") or ""),
+                            "git_blob": str(entry.get("git_blob") or ""),
+                        }
+            cur = dict(sorted(cur.items()))
+            prev_map = cur
+            out.append({k: dict(v) for k, v in cur.items()})
+            continue
+
+        if row.get("brief_hashes_unchanged") is True:
+            if prev_map is not None:
+                out.append({k: dict(v) for k, v in prev_map.items()})
+            else:
+                rec_path = str(row.get("brief_path") or "")
+                rec_sha = str(row.get("brief_sha256") or "")
+                rec_blob = str(row.get("brief_git_blob") or "")
+                synth = (
+                    {rec_path: {"sha256": rec_sha, "git_blob": rec_blob}}
+                    if (rec_path and (rec_sha or rec_blob))
+                    else {}
+                )
+                prev_map = synth
+                out.append({k: dict(v) for k, v in synth.items()})
+            continue
+
+        if row.get("brief_snapshot_taken") is True:
+            prev_map = {}
+            out.append({})
+            continue
+
+        out.append(None)
+    return out
+
+
+def _encode_brief_snapshot_fields(
+    brief_hashes: Mapping[str, Mapping[str, str]],
+    prior_map: Mapping[str, Mapping[str, str]] | None,
+) -> dict[str, Any]:
+    """Encode brief_hashes as full keyframe, unchanged marker, or minimal delta."""
+    cur_norm = _normalize_brief_hash_map(brief_hashes)
+    manifest_sha = compute_brief_manifest_sha256(cur_norm)
+    encoded: dict[str, Any] = {
+        "brief_snapshot_taken": True,
+        "brief_manifest_sha256": manifest_sha,
+    }
+    if prior_map is None:
+        encoded["brief_hashes"] = cur_norm
+        return encoded
+
+    prior_norm = _normalize_brief_hash_map(prior_map)
+    prior_sha = compute_brief_manifest_sha256(prior_norm)
+    if manifest_sha == prior_sha and cur_norm == prior_norm:
+        encoded["brief_hashes_unchanged"] = True
+        return encoded
+
+    added_or_changed = {
+        k: v for k, v in cur_norm.items() if prior_norm.get(k) != v
+    }
+    removed = sorted(k for k in prior_norm if k not in cur_norm)
+    delta_size = len(added_or_changed) + len(removed)
+    if not cur_norm or not prior_norm or delta_size > (len(cur_norm) / 2.0):
+        encoded["brief_hashes"] = cur_norm
+    else:
+        encoded["brief_hashes_delta"] = {
+            "added_or_changed": added_or_changed,
+            "removed": removed,
+        }
+    return encoded
+
+
+def _count_trials_from_rows(rows: Sequence[Mapping[str, Any]]) -> int:
     max_index = 0
     valid_rows = 0
     for obj in rows:
@@ -437,13 +654,21 @@ def _count_trials_from_bytes(raw: bytes) -> int:
 
 
 def read_trial_records(ledger_path: Path) -> tuple[dict[str, Any], ...]:
-    """Read all valid JSONL trial rows from a trial ledger."""
+    """Read all valid JSONL trial rows and transparently materialize full brief_hashes in memory."""
     if not ledger_path.is_file():
         return ()
     try:
-        return tuple(_parse_trial_rows_from_bytes(ledger_path.read_bytes()))
+        raw_rows = _parse_trial_rows_from_bytes(ledger_path.read_bytes())
     except OSError:
         return ()
+    reconstructed = reconstruct_trial_brief_hashes(raw_rows)
+    materialized: list[dict[str, Any]] = []
+    for row, brief_map in zip(raw_rows, reconstructed):
+        item = dict(row)
+        if brief_map is not None and not isinstance(item.get("brief_hashes"), Mapping):
+            item["brief_hashes"] = brief_map
+        materialized.append(item)
+    return tuple(materialized)
 
 
 def read_trial_count(ledger_path: Path) -> int:
@@ -485,6 +710,7 @@ def append_trial_record(
     ts_utc = ts_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     hash_input = cmd if cmd else f"manual:{label}:{metric}:{status}"
     cmd_sha256 = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+    cmd_preview = _format_cmd_preview(cmd)
 
     effective_ws = workspace_root if workspace_root is not None else _infer_ledger_workspace_root(ledger_path)
     brief_hashes: dict[str, dict[str, str]] | None = None
@@ -505,13 +731,24 @@ def append_trial_record(
         _lock_file(fh.fileno())
         try:
             fh.seek(0)
-            prev_k = _count_trials_from_bytes(fh.read())
+            existing_rows = _parse_trial_rows_from_bytes(fh.read())
+            prev_k = _count_trials_from_rows(existing_rows)
             next_k = prev_k + 1
+            prior_map: dict[str, dict[str, str]] | None = None
+            if brief_hashes is not None and existing_rows:
+                reconstructed_prev = reconstruct_trial_brief_hashes(existing_rows)
+                for candidate_map in reversed(reconstructed_prev):
+                    if candidate_map is not None:
+                        prior_map = candidate_map
+                        break
+
             row: dict[str, Any] = {
                 "trial_index": next_k,
                 "timestamp_utc": ts_utc,
                 "cmd_sha256": cmd_sha256,
             }
+            if cmd_preview:
+                row["cmd_preview"] = cmd_preview
             if label:
                 row["label"] = label
             if metric:
@@ -521,8 +758,7 @@ def append_trial_record(
             if z_stat is not None and math.isfinite(z_stat):
                 row["z_stat"] = float(z_stat)
             if brief_hashes is not None:
-                row["brief_snapshot_taken"] = True
-                row["brief_hashes"] = brief_hashes
+                row.update(_encode_brief_snapshot_fields(brief_hashes, prior_map))
                 if primary_brief_rel and primary_brief_rel in brief_hashes:
                     row["brief_path"] = primary_brief_rel
                     row["brief_sha256"] = brief_hashes[primary_brief_rel]["sha256"]
@@ -538,6 +774,380 @@ def append_trial_record(
         finally:
             _unlock_file(fh.fileno())
     return row
+
+
+def _build_compacted_trial_rows(
+    raw_rows: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, dict[str, str]] | None]]:
+    reconstructed = reconstruct_trial_brief_hashes(raw_rows)
+    compacted: list[dict[str, Any]] = []
+    prior_map: dict[str, dict[str, str]] | None = None
+    for orig, brief_map in zip(raw_rows, reconstructed):
+        new_row = {
+            k: v
+            for k, v in orig.items()
+            if k
+            not in (
+                "brief_hashes",
+                "brief_hashes_unchanged",
+                "brief_hashes_delta",
+                "brief_manifest_sha256",
+            )
+        }
+        if brief_map is not None:
+            new_row.update(_encode_brief_snapshot_fields(brief_map, prior_map))
+            prior_map = brief_map
+        compacted.append(new_row)
+    return compacted, reconstructed
+
+
+def _serialize_trial_rows(rows: Sequence[Mapping[str, Any]]) -> bytes:
+    if not rows:
+        return b""
+    return (
+        "\n".join(json.dumps(row, separators=(",", ":")) for row in rows) + "\n"
+    ).encode("utf-8")
+
+
+def audit_trial_ledger(
+    ledger_path: Path,
+    *,
+    alpha: float = 0.05,
+    burst_threshold_seconds: float = 15.0,
+) -> dict[str, Any]:
+    """Read-only diagnostic summary of a JSONL trial ledger."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if not ledger_path.is_file():
+        return {
+            "ledger_path": str(ledger_path),
+            "exists": False,
+            "byte_size": 0,
+            "row_count": 0,
+            "effective_k": 0,
+            "hurdle_alpha": float(alpha),
+            "deflated_z_hurdle": 0.0,
+            "rows_with_z_stat": 0,
+            "rows_missing_z_stat": 0,
+            "max_z_stat": None,
+            "snapshot_row_count": 0,
+            "full_brief_hash_rows": 0,
+            "unchanged_brief_hash_rows": 0,
+            "delta_brief_hash_rows": 0,
+            "distinct_manifests": 0,
+            "manifest_transitions": 0,
+            "burst_threshold_seconds": float(burst_threshold_seconds),
+            "burst_cluster_count": 0,
+            "burst_row_count": 0,
+            "burst_clusters": [],
+            "estimated_compacted_bytes": 0,
+            "estimated_savings_bytes": 0,
+            "estimated_savings_pct": 0.0,
+        }
+
+    raw_bytes = ledger_path.read_bytes()
+    raw_rows = _parse_trial_rows_from_bytes(raw_bytes)
+    compacted_rows, reconstructed = _build_compacted_trial_rows(raw_rows)
+    effective_k = _count_trials_from_rows(raw_rows)
+    deflated_hurdle = (
+        round(compute_deflated_z_hurdle(effective_k, alpha), 6) if effective_k > 0 else 0.0
+    )
+
+    rows_with_z = 0
+    rows_missing_z = 0
+    max_z: float | None = None
+    full_rows = 0
+    unchanged_rows = 0
+    delta_rows = 0
+    snapshot_rows = 0
+    distinct_manifests: set[str] = set()
+    manifest_transitions = 0
+    prev_manifest: str | None = None
+
+    parsed_ts_rows: list[tuple[dt.datetime, dict[str, Any]]] = []
+    for row, brief_map in zip(raw_rows, reconstructed):
+        z_val = row.get("z_stat")
+        if isinstance(z_val, (int, float)) and not isinstance(z_val, bool) and math.isfinite(float(z_val)):
+            zf = float(z_val)
+            rows_with_z += 1
+            if max_z is None or zf > max_z:
+                max_z = zf
+        else:
+            rows_missing_z += 1
+
+        if isinstance(row.get("brief_hashes"), Mapping):
+            full_rows += 1
+        elif row.get("brief_hashes_unchanged") is True:
+            unchanged_rows += 1
+        elif isinstance(row.get("brief_hashes_delta"), Mapping):
+            delta_rows += 1
+
+        if brief_map is not None:
+            snapshot_rows += 1
+            m_sha = compute_brief_manifest_sha256(brief_map)
+            distinct_manifests.add(m_sha)
+            if prev_manifest is not None and m_sha != prev_manifest:
+                manifest_transitions += 1
+            prev_manifest = m_sha
+
+        raw_ts = row.get("timestamp_utc")
+        if isinstance(raw_ts, str) and raw_ts.strip():
+            parsed_dt = parse_iso_timestamp(raw_ts.strip(), default_tz=dt.timezone.utc)
+            if parsed_dt is not None:
+                parsed_ts_rows.append((parsed_dt.astimezone(dt.timezone.utc), row))
+
+    burst_clusters: list[dict[str, Any]] = []
+    cur_cluster: list[tuple[dt.datetime, dict[str, Any]]] = []
+
+    def _flush_cluster() -> None:
+        if len(cur_cluster) < 2:
+            return
+        indices = [
+            int(r["trial_index"])
+            if isinstance(r.get("trial_index"), int) and not isinstance(r.get("trial_index"), bool)
+            else 0
+            for _, r in cur_cluster
+        ]
+        missing_z_cnt = sum(
+            1
+            for _, r in cur_cluster
+            if not (
+                isinstance(r.get("z_stat"), (int, float))
+                and not isinstance(r.get("z_stat"), bool)
+                and math.isfinite(float(r["z_stat"]))
+            )
+        )
+        span = max(0.0, (cur_cluster[-1][0] - cur_cluster[0][0]).total_seconds())
+        burst_clusters.append(
+            {
+                "start_trial_index": indices[0],
+                "end_trial_index": indices[-1],
+                "trial_indices": indices,
+                "count": len(cur_cluster),
+                "span_seconds": round(span, 3),
+                "start_utc": str(cur_cluster[0][1].get("timestamp_utc") or ""),
+                "end_utc": str(cur_cluster[-1][1].get("timestamp_utc") or ""),
+                "missing_z_stat_count": missing_z_cnt,
+            }
+        )
+
+    for ts_dt, row in parsed_ts_rows:
+        if not cur_cluster:
+            cur_cluster.append((ts_dt, row))
+            continue
+        gap = abs((ts_dt - cur_cluster[-1][0]).total_seconds())
+        if gap < burst_threshold_seconds:
+            cur_cluster.append((ts_dt, row))
+        else:
+            _flush_cluster()
+            cur_cluster = [(ts_dt, row)]
+    _flush_cluster()
+
+    byte_size = len(raw_bytes)
+    compacted_bytes = len(_serialize_trial_rows(compacted_rows))
+    savings_bytes = max(0, byte_size - compacted_bytes)
+    savings_pct = round((100.0 * savings_bytes) / byte_size, 1) if byte_size > 0 else 0.0
+
+    return {
+        "ledger_path": str(ledger_path),
+        "exists": True,
+        "byte_size": byte_size,
+        "row_count": len(raw_rows),
+        "effective_k": effective_k,
+        "hurdle_alpha": float(alpha),
+        "deflated_z_hurdle": deflated_hurdle,
+        "rows_with_z_stat": rows_with_z,
+        "rows_missing_z_stat": rows_missing_z,
+        "max_z_stat": max_z,
+        "snapshot_row_count": snapshot_rows,
+        "full_brief_hash_rows": full_rows,
+        "unchanged_brief_hash_rows": unchanged_rows,
+        "delta_brief_hash_rows": delta_rows,
+        "distinct_manifests": len(distinct_manifests),
+        "manifest_transitions": manifest_transitions,
+        "burst_threshold_seconds": float(burst_threshold_seconds),
+        "burst_cluster_count": len(burst_clusters),
+        "burst_row_count": sum(int(c["count"]) for c in burst_clusters),
+        "burst_clusters": burst_clusters,
+        "estimated_compacted_bytes": compacted_bytes,
+        "estimated_savings_bytes": savings_bytes,
+        "estimated_savings_pct": savings_pct,
+    }
+
+
+def format_trial_audit(summary: Mapping[str, Any]) -> str:
+    """Format an audit_trial_ledger summary as human-readable text."""
+    lines = [
+        "Epistemic Trial Ledger Audit",
+        "----------------------------",
+        f"Ledger path          : {summary.get('ledger_path', '')}",
+        f"Exists               : {summary.get('exists', False)}",
+        f"Effective K          : {summary.get('effective_k', 0)} ({summary.get('row_count', 0)} rows)",
+        (
+            f"Deflated z-hurdle    : {summary.get('deflated_z_hurdle', 0.0):.4f} "
+            f"(alpha={summary.get('hurdle_alpha', 0.05)})"
+        ),
+        (
+            f"Ledger size          : {summary.get('byte_size', 0):,} bytes "
+            f"(compacted est: {summary.get('estimated_compacted_bytes', 0):,} bytes, "
+            f"savings: {summary.get('estimated_savings_pct', 0.0):.1f}%)"
+        ),
+        (
+            f"Brief snapshots      : {summary.get('snapshot_row_count', 0)} total "
+            f"(full={summary.get('full_brief_hash_rows', 0)}, "
+            f"unchanged={summary.get('unchanged_brief_hash_rows', 0)}, "
+            f"delta={summary.get('delta_brief_hash_rows', 0)})"
+        ),
+        (
+            f"Manifest transitions : {summary.get('manifest_transitions', 0)} "
+            f"({summary.get('distinct_manifests', 0)} distinct manifests)"
+        ),
+        (
+            f"z_stat coverage      : {summary.get('rows_with_z_stat', 0)} recorded, "
+            f"{summary.get('rows_missing_z_stat', 0)} missing"
+            + (
+                f", max_z={summary['max_z_stat']}"
+                if summary.get("max_z_stat") is not None
+                else ""
+            )
+        ),
+        (
+            f"Burst clusters (<{summary.get('burst_threshold_seconds', 15.0):.0f}s): "
+            f"{summary.get('burst_cluster_count', 0)} "
+            f"({summary.get('burst_row_count', 0)} rows)"
+        ),
+    ]
+    clusters = summary.get("burst_clusters")
+    if isinstance(clusters, list):
+        for cl in clusters[:10]:
+            if isinstance(cl, Mapping):
+                lines.append(
+                    f"  - trials #{cl.get('start_trial_index')}..#{cl.get('end_trial_index')}: "
+                    f"{cl.get('count')} rows in {cl.get('span_seconds')}s "
+                    f"(missing_z={cl.get('missing_z_stat_count')})"
+                )
+    return "\n".join(lines)
+
+
+def compact_trial_ledger(ledger_path: Path) -> dict[str, Any]:
+    """Losslessly deduplicate brief_hashes in a JSONL trial ledger in-place.
+
+    Preserves exact K, trial_index, cmd_sha256, z_stat, all metadata fields, and
+    exact reconstructed brief_hashes on every row.
+    """
+    if ledger_path.is_symlink():
+        raise ValueError(f"Refusing to compact symlinked trial ledger: {ledger_path}")
+    if not ledger_path.is_file():
+        return {
+            "ledger_path": str(ledger_path),
+            "exists": False,
+            "compacted": False,
+            "row_count": 0,
+            "effective_k": 0,
+            "bytes_before": 0,
+            "bytes_after": 0,
+            "bytes_saved": 0,
+            "savings_pct": 0.0,
+            "full_brief_hash_rows_after": 0,
+            "unchanged_brief_hash_rows_after": 0,
+            "delta_brief_hash_rows_after": 0,
+            "verified_lossless": True,
+        }
+
+    with ledger_path.open("r+b") as fh:
+        _lock_file(fh.fileno())
+        try:
+            fh.seek(0)
+            raw_bytes = fh.read()
+            raw_rows = _parse_trial_rows_from_bytes(raw_bytes)
+            compacted_rows, orig_reconstructed = _build_compacted_trial_rows(raw_rows)
+            compacted_bytes = _serialize_trial_rows(compacted_rows)
+
+            verify_rows = _parse_trial_rows_from_bytes(compacted_bytes)
+            verify_reconstructed = reconstruct_trial_brief_hashes(verify_rows)
+            if len(verify_rows) != len(raw_rows) or _count_trials_from_rows(
+                verify_rows
+            ) != _count_trials_from_rows(raw_rows):
+                raise RuntimeError("Trial ledger compaction failed row count / K verification.")
+            for orig, after, m_orig, m_after in zip(
+                raw_rows, verify_rows, orig_reconstructed, verify_reconstructed
+            ):
+                if (
+                    orig.get("trial_index") != after.get("trial_index")
+                    or orig.get("cmd_sha256") != after.get("cmd_sha256")
+                    or orig.get("z_stat") != after.get("z_stat")
+                    or m_orig != m_after
+                ):
+                    raise RuntimeError("Trial ledger compaction failed lossless row verification.")
+
+            did_compact = compacted_bytes != raw_bytes
+            if did_compact:
+                fd, tmp_name = tempfile.mkstemp(
+                    prefix=".epistemic_trials_compact_",
+                    suffix=".tmp",
+                    dir=str(ledger_path.parent),
+                )
+                tmp_path = Path(tmp_name)
+                try:
+                    with os.fdopen(fd, "wb") as tmp_fh:
+                        tmp_fh.write(compacted_bytes)
+                        tmp_fh.flush()
+                        os.fsync(tmp_fh.fileno())
+                    os.replace(tmp_path, ledger_path)
+                except BaseException:
+                    with contextlib.suppress(OSError):
+                        tmp_path.unlink()
+                    raise
+        finally:
+            _unlock_file(fh.fileno())
+
+    bytes_before = len(raw_bytes)
+    bytes_after = len(compacted_bytes)
+    bytes_saved = max(0, bytes_before - bytes_after)
+    savings_pct = round((100.0 * bytes_saved) / bytes_before, 1) if bytes_before > 0 else 0.0
+    full_after = sum(1 for r in compacted_rows if isinstance(r.get("brief_hashes"), Mapping))
+    unchanged_after = sum(1 for r in compacted_rows if r.get("brief_hashes_unchanged") is True)
+    delta_after = sum(1 for r in compacted_rows if isinstance(r.get("brief_hashes_delta"), Mapping))
+
+    return {
+        "ledger_path": str(ledger_path),
+        "exists": True,
+        "compacted": did_compact,
+        "row_count": len(compacted_rows),
+        "effective_k": _count_trials_from_rows(compacted_rows),
+        "bytes_before": bytes_before,
+        "bytes_after": bytes_after,
+        "bytes_saved": bytes_saved,
+        "savings_pct": savings_pct,
+        "full_brief_hash_rows_after": full_after,
+        "unchanged_brief_hash_rows_after": unchanged_after,
+        "delta_brief_hash_rows_after": delta_after,
+        "verified_lossless": True,
+    }
+
+
+def format_trial_compact(result: Mapping[str, Any]) -> str:
+    """Format a compact_trial_ledger result as human-readable text."""
+    return "\n".join(
+        [
+            "Epistemic Trial Ledger Compaction",
+            "---------------------------------",
+            f"Ledger path       : {result.get('ledger_path', '')}",
+            f"Compacted         : {result.get('compacted', False)}",
+            f"Effective K       : {result.get('effective_k', 0)} ({result.get('row_count', 0)} rows)",
+            (
+                f"Size change       : {result.get('bytes_before', 0):,} -> "
+                f"{result.get('bytes_after', 0):,} bytes "
+                f"(saved {result.get('bytes_saved', 0):,} bytes / {result.get('savings_pct', 0.0):.1f}%)"
+            ),
+            (
+                f"Snapshot layout   : full={result.get('full_brief_hash_rows_after', 0)}, "
+                f"unchanged={result.get('unchanged_brief_hash_rows_after', 0)}, "
+                f"delta={result.get('delta_brief_hash_rows_after', 0)}"
+            ),
+            f"Verified lossless : {result.get('verified_lossless', False)}",
+        ]
+    )
 
 
 def compute_deflated_z_hurdle(
@@ -1305,15 +1915,19 @@ def _check_git_preregistration_order(
                 )
 
     # Verify execution-time preregistration brief hashes recorded in the trial ledger (defeats %ct/history forging).
-    stamped_rows = [
-        row
-        for row in ledger_rows
+    reconstructed_maps = reconstruct_trial_brief_hashes(ledger_rows)
+    stamped_pairs = [
+        (row, brief_map)
+        for row, brief_map in zip(ledger_rows, reconstructed_maps)
         if row.get("brief_snapshot_taken") is True
         or "brief_hashes" in row
+        or "brief_hashes_unchanged" in row
+        or "brief_hashes_delta" in row
+        or "brief_manifest_sha256" in row
         or "brief_sha256" in row
         or "brief_git_blob" in row
     ]
-    if stamped_rows and brief_res.is_file():
+    if stamped_pairs and brief_res.is_file():
         try:
             audited_rel = brief_res.relative_to(root_res).as_posix()
         except ValueError:
@@ -1337,9 +1951,9 @@ def _check_git_preregistration_order(
                     )
 
         matched_stamped = 0
-        for row in stamped_rows:
+        for row, reconstructed_map in stamped_pairs:
             t_idx = row.get("trial_index", "?")
-            rec_map = row.get("brief_hashes")
+            rec_map = reconstructed_map if reconstructed_map is not None else row.get("brief_hashes")
             if isinstance(rec_map, dict):
                 if not rec_map:
                     fail_evidence.append(
@@ -1380,7 +1994,7 @@ def _check_git_preregistration_order(
         if matched_stamped == 0 and not fail_evidence:
             fail_evidence.append(
                 f"Execution-time prereg violation: audited brief '{audited_rel}' was absent from "
-                f"all {len(stamped_rows)} stamped trial ledger snapshot(s)"
+                f"all {len(stamped_pairs)} stamped trial ledger snapshot(s)"
             )
         elif matched_stamped > 0 and not fail_evidence:
             pass_evidence.append(

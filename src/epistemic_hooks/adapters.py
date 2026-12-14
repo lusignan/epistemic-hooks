@@ -857,8 +857,57 @@ def _split_shell_pipes(clause: str) -> list[str]:
     return parts
 
 
+def _is_python_wrapper_target(tokens: list[str]) -> list[str] | None:
+    """If tokens invoke python ... heavy_reservation.py run ... -- <cmd> or -m execution_governor reserve run ... -- <cmd>, return <cmd>."""
+    if len(tokens) < 4:
+        return None
+    base = Path(tokens[0]).name.lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    if not (base in ("python", "python2", "pypy", "pypy3") or base.startswith("python3")):
+        return None
+    idx = 1
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok in ("-W", "-X", "--check-hash-based-pycs"):
+            idx += 2
+            continue
+        if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            idx += 1
+            continue
+        if tok == "-m" and idx + 1 < n:
+            mod = tokens[idx + 1].lower().replace("-", "_")
+            if (
+                mod in ("execution_governor", "execution_governor.cli")
+                and idx + 3 < n
+                and tokens[idx + 2] == "reserve"
+                and tokens[idx + 3] == "run"
+                and "--" in tokens[idx + 4 :]
+            ):
+                sep = tokens.index("--", idx + 4)
+                if sep + 1 < n:
+                    return tokens[sep + 1 :]
+            return None
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        script_base = Path(tok).name.lower()
+        if (
+            script_base == "heavy_reservation.py"
+            and idx + 1 < n
+            and tokens[idx + 1] == "run"
+            and "--" in tokens[idx + 2 :]
+        ):
+            sep = tokens.index("--", idx + 2)
+            if sep + 1 < n:
+                return tokens[sep + 1 :]
+        return None
+    return None
+
+
 def _strip_shell_wrappers(tokens: list[str]) -> tuple[list[str], str]:
-    """Strip leading env assignments and wrapper commands; return (remaining_tokens, chdir_override)."""
+    """Strip leading env assignments and transparent wrapper commands; return (remaining_tokens, chdir_override)."""
     out = list(tokens)
     chdir_override = ""
     while out:
@@ -867,11 +916,37 @@ def _strip_shell_wrappers(tokens: list[str]) -> tuple[list[str], str]:
             out = out[1:]
             continue
         base = Path(tok).name
-        if base in _SHELL_WRAPPER_CMDS:
+        low_base = base.lower()
+        if low_base.endswith(".exe"):
+            low_base = low_base[:-4]
+
+        if low_base == "command":
+            # `command -v` / `command -V` is a read-only lookup, not execution.
+            j = 1
+            is_lookup = False
+            while j < len(out) and out[j].startswith("-") and out[j] != "--":
+                if "v" in out[j][1:] or "V" in out[j][1:]:
+                    is_lookup = True
+                    break
+                j += 1
+            if is_lookup:
+                break
             out = out[1:]
-            if base == "env":
+            while out and out[0].startswith("-"):
+                flag = out[0]
+                out = out[1:]
+                if flag == "--":
+                    break
+            continue
+
+        if low_base in _SHELL_WRAPPER_CMDS:
+            out = out[1:]
+            if low_base == "env":
                 while out and out[0].startswith("-"):
                     flag = out[0]
+                    if flag == "--":
+                        out = out[1:]
+                        break
                     if flag in ("-C", "--chdir") and len(out) >= 2:
                         chdir_override = out[1]
                         out = out[2:]
@@ -882,30 +957,119 @@ def _strip_shell_wrappers(tokens: list[str]) -> tuple[list[str], str]:
                         out = out[2:]
                     else:
                         out = out[1:]
-            elif base == "sudo":
+            elif low_base == "sudo":
                 while out and out[0].startswith("-"):
-                    out = out[2:] if out[0] in ("-u", "-g", "-C") and len(out) >= 2 else out[1:]
+                    flag = out[0]
+                    if flag == "--":
+                        out = out[1:]
+                        break
+                    out = out[2:] if flag in ("-u", "-g", "-C") and len(out) >= 2 else out[1:]
+            elif low_base == "nice":
+                while out and out[0].startswith("-"):
+                    flag = out[0]
+                    if flag == "--":
+                        out = out[1:]
+                        break
+                    out = out[2:] if flag in ("-n", "--adjustment") and len(out) >= 2 else out[1:]
+            elif low_base == "time":
+                while out and out[0].startswith("-"):
+                    flag = out[0]
+                    if flag == "--":
+                        out = out[1:]
+                        break
+                    out = out[2:] if flag in ("-f", "-o", "--format", "--output") and len(out) >= 2 else out[1:]
             continue
-        if base == "timeout" and len(out) >= 3:
+
+        if low_base == "timeout" and len(out) >= 3:
             out = out[1:]
             while out and out[0].startswith("-"):
-                out = out[2:] if out[0] in ("-k", "-s") and len(out) >= 2 else out[1:]
+                flag = out[0]
+                if flag == "--":
+                    out = out[1:]
+                    break
+                if flag in ("-k", "-s", "--kill-after", "--signal") and len(out) >= 2:
+                    out = out[2:]
+                else:
+                    out = out[1:]
             if out:
                 out = out[1:]  # duration argument
             continue
-        if base in ("uv", "poetry", "pipenv") and len(out) >= 3 and out[1] == "run":
+
+        if low_base in ("uv", "poetry", "pipenv") and len(out) >= 3 and out[1] == "run":
             out = out[2:]
             while out and out[0].startswith("-"):
-                if out[0] in ("--directory", "-C", "--with", "--python") and len(out) >= 2:
-                    if out[0] in ("--directory", "-C"):
+                flag = out[0]
+                if flag == "--":
+                    out = out[1:]
+                    break
+                if flag in (
+                    "--directory",
+                    "-C",
+                    "--with",
+                    "--with-editable",
+                    "--python",
+                    "-p",
+                    "--project",
+                    "--env-file",
+                    "--group",
+                    "--extra",
+                    "--from",
+                    "--resolution",
+                    "--prerelease",
+                    "--index-url",
+                    "--extra-index-url",
+                ) and len(out) >= 2:
+                    if flag in ("--directory", "-C"):
                         chdir_override = out[1]
                     out = out[2:]
-                elif out[0].startswith("--directory="):
-                    chdir_override = out[0].split("=", 1)[1]
+                elif flag.startswith("--directory="):
+                    chdir_override = flag.split("=", 1)[1]
                     out = out[1:]
                 else:
                     out = out[1:]
             continue
+
+        if low_base in ("conda", "mamba", "micromamba") and len(out) >= 3 and out[1] == "run":
+            out = out[2:]
+            while out and out[0].startswith("-"):
+                flag = out[0]
+                if flag == "--":
+                    out = out[1:]
+                    break
+                if flag in ("-n", "--name", "-p", "--prefix", "--cwd") and len(out) >= 2:
+                    if flag == "--cwd":
+                        chdir_override = out[1]
+                    out = out[2:]
+                elif flag.startswith("--cwd="):
+                    chdir_override = flag.split("=", 1)[1]
+                    out = out[1:]
+                else:
+                    out = out[1:]
+            continue
+
+        if (
+            low_base == "execution-governor"
+            and len(out) >= 4
+            and out[1] == "reserve"
+            and out[2] == "run"
+            and "--" in out[3:]
+        ):
+            sep = out.index("--", 3)
+            if sep + 1 < len(out):
+                out = out[sep + 1 :]
+                continue
+
+        if low_base == "heavy_reservation.py" and len(out) >= 3 and out[1] == "run" and "--" in out[2:]:
+            sep = out.index("--", 2)
+            if sep + 1 < len(out):
+                out = out[sep + 1 :]
+                continue
+
+        py_unwrapped = _is_python_wrapper_target(out)
+        if py_unwrapped is not None:
+            out = py_unwrapped
+            continue
+
         break
     return out, chdir_override
 
@@ -6186,6 +6350,373 @@ _DRY_RUN_VALUE_OPTION_FLAGS: frozenset[str] = frozenset(
     }
 )
 _DRY_RUN_BOOL_TRUE: frozenset[str] = frozenset({"true", "1", "yes"})
+_DRY_RUN_BOOL_FALSE: frozenset[str] = frozenset({"false", "0", "no", "off"})
+_DRY_RUN_FAST_FAIL_RE = re.compile(r"^--[a-z0-9_-]*fast[-_]fail[a-z0-9_-]*(?:=(.*))?$")
+_POST_TOOL_EXITED_CODE_RE = re.compile(r"(?i)\bcommand\s+exited\s+with\s+(?:exit\s+)?code\s+(-?\d+)\b")
+_POST_TOOL_INT_STR_RE = re.compile(r"^-?\d+$")
+_POST_TOOL_FAILED_STATUSES: frozenset[str] = frozenset(
+    {"ERROR", "CANCELED", "CANCELLED", "FAILED", "FAILURE", "TIMEOUT", "TIMED_OUT", "ABORTED"}
+)
+_POST_TOOL_EXIT_CODE_KEYS: tuple[str, ...] = (
+    "exit_code",
+    "exitCode",
+    "returncode",
+    "return_code",
+    "exitStatus",
+    "exit_status",
+)
+_POST_TOOL_RESPONSE_CONTAINERS: tuple[str, ...] = (
+    "tool_response",
+    "toolResponse",
+    "toolResult",
+    "result",
+    "tool_output",
+    "output",
+    "response",
+)
+_PASSIVE_HEAD_BINARIES: frozenset[str] = frozenset(
+    {
+        "grep",
+        "egrep",
+        "fgrep",
+        "rg",
+        "ag",
+        "ack",
+        "nl",
+        "cat",
+        "bat",
+        "head",
+        "tail",
+        "less",
+        "more",
+        "awk",
+        "gawk",
+        "mawk",
+        "nawk",
+        "wc",
+        "ls",
+        "fd",
+        "stat",
+        "file",
+        "diff",
+        "cmp",
+        "comm",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "echo",
+        "printf",
+        "true",
+        "false",
+        "test",
+        "[",
+        "[[",
+        "git",
+        "gh",
+        "mypy",
+        "pyright",
+        "ruff",
+        "flake8",
+        "black",
+        "isort",
+        "pylint",
+        "bandit",
+        "vulture",
+        "pyflakes",
+        "pycodestyle",
+        "pydocstyle",
+        "autopep8",
+        "yapf",
+        "ast-merge-gate",
+        "epistemic-hooks",
+        "execution-governor",
+        "git-ledger-rotate",
+        "eutectic",
+        "which",
+        "type",
+        "whereis",
+        "dirname",
+        "basename",
+        "realpath",
+        "readlink",
+        "pwd",
+        "cd",
+        "pushd",
+        "popd",
+        "export",
+        "unset",
+        "set",
+        "alias",
+        "unalias",
+        "hash",
+        "sleep",
+        "date",
+        "uname",
+        "id",
+        "whoami",
+        "hostname",
+        "df",
+        "du",
+        "free",
+        "ps",
+        "lsof",
+        "pgrep",
+        "md5",
+        "md5sum",
+        "shasum",
+        "sha256sum",
+        "sha1sum",
+        "cksum",
+        "strings",
+        "hexdump",
+        "xxd",
+        "od",
+        "tree",
+        "tac",
+        "rev",
+        "paste",
+        "join",
+        "fold",
+        "fmt",
+        "column",
+        "jq",
+        "yq",
+        "tee",
+        "touch",
+        "mkdir",
+        "rmdir",
+        "cp",
+        "mv",
+        "rm",
+        "ln",
+        "chmod",
+        "chown",
+    }
+)
+_PASSIVE_PYTHON_MODULES: frozenset[str] = frozenset(
+    {
+        "py_compile",
+        "compileall",
+        "mypy",
+        "pyright",
+        "ruff",
+        "flake8",
+        "black",
+        "isort",
+        "pylint",
+        "bandit",
+        "vulture",
+        "pyflakes",
+        "pycodestyle",
+        "pydocstyle",
+        "ast_merge_gate",
+        "epistemic_hooks",
+        "execution_governor",
+        "git_ledger_rotate",
+        "eutectic",
+        "pip",
+        "venv",
+        "ensurepip",
+        "site",
+        "sysconfig",
+        "inspect",
+        "dis",
+        "ast",
+        "tokenize",
+        "json.tool",
+        "http.server",
+    }
+)
+_PYTEST_NON_EXEC_FLAGS: frozenset[str] = frozenset(
+    {"--collect-only", "--co", "--fixtures", "--markers", "--setup-only", "--setup-plan"}
+)
+_TASK_RUNNER_BINARIES: frozenset[str] = frozenset(
+    {
+        "make",
+        "just",
+        "task",
+        "rake",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "cargo",
+        "go",
+        "bazel",
+        "buck",
+        "buck2",
+        "gradle",
+        "mvn",
+        "nox",
+        "tox",
+        "hatch",
+        "pdm",
+        "rye",
+    }
+)
+_INLINE_PY_EVAL_CALL_RE = re.compile(
+    r"(?i)(?:^|_)(?:eval|evaluate|evaluation|fit|train|predict|score|backtest|"
+    r"simulate|sim|optimize|opt|bench|benchmark|run|main|execute|pipeline|"
+    r"sweep|search|infer|inference|calibrate|validate|cv|cross_val|fold|trial|"
+    r"experiment|compute|solve|check_holdout)(?:$|_|s$)"
+)
+_INLINE_PY_READONLY_MODULES: frozenset[str] = frozenset(
+    {
+        "inspect",
+        "ast",
+        "dis",
+        "tokenize",
+        "typing",
+        "dataclasses",
+        "pkgutil",
+        "json",
+        "tomllib",
+        "tomli",
+        "csv",
+        "pathlib",
+        "re",
+        "fnmatch",
+        "hashlib",
+        "pprint",
+        "textwrap",
+        "collections",
+        "itertools",
+        "functools",
+        "math",
+        "statistics",
+        "datetime",
+        "sys",
+        "platform",
+        "posixpath",
+        "ntpath",
+    }
+)
+_INLINE_PY_READONLY_BUILTINS: frozenset[str] = frozenset(
+    {
+        "print",
+        "len",
+        "sorted",
+        "list",
+        "dict",
+        "set",
+        "frozenset",
+        "tuple",
+        "str",
+        "repr",
+        "type",
+        "isinstance",
+        "issubclass",
+        "dir",
+        "vars",
+        "getattr",
+        "hasattr",
+        "id",
+        "enumerate",
+        "zip",
+        "range",
+        "min",
+        "max",
+        "sum",
+        "any",
+        "all",
+        "bool",
+        "int",
+        "float",
+        "round",
+        "abs",
+        "format",
+        "iter",
+        "next",
+        "map",
+        "filter",
+        "reversed",
+        "chr",
+        "ord",
+        "hex",
+        "hash",
+        "callable",
+        "help",
+    }
+)
+_INLINE_PY_READONLY_METHODS: frozenset[str] = frozenset(
+    {
+        "read_parquet_schema",
+        "scan_parquet",
+        "collect_schema",
+        "read_schema",
+        "read_metadata",
+        "parquetfile",
+        "get_schema",
+        "schema",
+        "columns",
+        "dtypes",
+        "shape",
+        "head",
+        "tail",
+        "describe",
+        "glimpse",
+        "info",
+        "load",
+        "loads",
+        "safe_load",
+        "reader",
+        "dictreader",
+        "read_text",
+        "read_bytes",
+        "stat",
+        "exists",
+        "is_file",
+        "is_dir",
+        "glob",
+        "rglob",
+        "iterdir",
+        "resolve",
+        "relative_to",
+        "as_posix",
+        "listdir",
+        "walk",
+        "getsource",
+        "getsourcelines",
+        "signature",
+        "getfile",
+        "getmembers",
+        "getdoc",
+        "getmodule",
+        "items",
+        "keys",
+        "values",
+        "get",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "split",
+        "splitlines",
+        "join",
+        "replace",
+        "startswith",
+        "endswith",
+        "lower",
+        "upper",
+        "find",
+        "count",
+        "format",
+        "append",
+        "extend",
+        "sort",
+        "copy",
+        "add",
+        "update",
+        "encode",
+        "decode",
+        "read",
+        "readline",
+        "readlines",
+        "close",
+        "path",
+    }
+)
+_HEREDOC_TAG_RE = re.compile(r"<<-?(__EH_HEREDOC_\d+__)")
 _DRY_RUN_OPAQUE_CMDS: frozenset[str] = frozenset(
     {"eval", "xargs", "source", ".", "echo", "printf"}
 )
@@ -6442,11 +6973,18 @@ def _tokens_have_dry_run_flag(args: Sequence[str]) -> bool:
             return True
         if low.startswith("--dry-run=") and low.split("=", 1)[1].strip() in _DRY_RUN_BOOL_TRUE:
             return True
-        if low == "--stage=dry-run":
+        ff_m = _DRY_RUN_FAST_FAIL_RE.match(low)
+        if ff_m is not None:
+            ff_val = ff_m.group(1)
+            if ff_val is None or ff_val.strip() not in _DRY_RUN_BOOL_FALSE:
+                return True
+        if low == "--stage=dry-run" or (low.startswith("--stage=") and "fast-fail" in low.split("=", 1)[1]):
             return True
         if low == "--stage":
-            if idx + 1 < n and args[idx + 1].strip().lower() == "dry-run":
-                return True
+            if idx + 1 < n:
+                stage_val = args[idx + 1].strip().lower()
+                if stage_val == "dry-run" or "fast-fail" in stage_val:
+                    return True
             idx += 2
             continue
         idx += 1
@@ -6630,6 +7168,1042 @@ def _is_dry_run_eval_command(
     return _segment_has_dry_run_flag(segments[0], eval_patterns, _depth=_depth)
 
 
+def _extract_post_tool_failed(payload: Mapping[str, Any]) -> tuple[bool, str]:
+    """Return (True, reason) when a Claude Code, Google Antigravity, or Gemini CLI PostToolUse/AfterTool payload indicates command failure."""
+    containers: list[Mapping[str, Any]] = [payload]
+    tc = payload.get("toolCall")
+    if isinstance(tc, Mapping):
+        for sub_k in ("result", "response", "toolResult", "toolResponse"):
+            sub_v = tc.get(sub_k)
+            if isinstance(sub_v, Mapping):
+                containers.append(sub_v)
+    for key in _POST_TOOL_RESPONSE_CONTAINERS:
+        val = payload.get(key)
+        if isinstance(val, Mapping):
+            containers.append(val)
+            nested = val.get("response") or val.get("result")
+            if isinstance(nested, Mapping):
+                containers.append(nested)
+
+    explicit_zero = False
+    for container in containers:
+        for flag_key in ("is_error", "isError", "interrupted", "canceled", "cancelled", "failed"):
+            if container.get(flag_key) is True:
+                return True, f"{flag_key}=true"
+        for ok_key in ("success", "ok"):
+            if container.get(ok_key) is False:
+                return True, f"{ok_key}=false"
+        for status_key in ("status", "state", "outcome"):
+            raw_status = container.get(status_key)
+            if isinstance(raw_status, str) and raw_status.strip().upper() in _POST_TOOL_FAILED_STATUSES:
+                return True, f"{status_key}={raw_status.strip()}"
+        for err_key in ("error", "errorMessage", "error_message"):
+            raw_err = container.get(err_key)
+            if raw_err is True:
+                return True, f"{err_key}=true"
+            if isinstance(raw_err, str) and raw_err.strip():
+                return True, f"{err_key}={raw_err.strip()[:60]}"
+            if isinstance(raw_err, (Mapping, list)) and len(raw_err) > 0:
+                return True, f"{err_key}=present"
+        for code_key in _POST_TOOL_EXIT_CODE_KEYS:
+            if code_key not in container:
+                continue
+            raw_code = container.get(code_key)
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                if raw_code != 0:
+                    return True, f"{code_key}={raw_code}"
+                explicit_zero = True
+            elif isinstance(raw_code, str) and _POST_TOOL_INT_STR_RE.match(raw_code.strip()):
+                parsed_code = int(raw_code.strip())
+                if parsed_code != 0:
+                    return True, f"{code_key}={parsed_code}"
+                explicit_zero = True
+
+    if not explicit_zero:
+        raw_texts: list[str] = []
+        for container in containers:
+            for tkey in (
+                "tool_response",
+                "toolResponse",
+                "toolResult",
+                "output",
+                "stdout",
+                "stderr",
+                "result",
+                "tool_output",
+                "content",
+                "text",
+                "message",
+            ):
+                tval = container.get(tkey)
+                if isinstance(tval, str) and tval.strip():
+                    raw_texts.append(tval)
+        for text in raw_texts:
+            for match in _POST_TOOL_EXITED_CODE_RE.finditer(text):
+                try:
+                    code = int(match.group(1))
+                except ValueError:
+                    continue
+                if code != 0:
+                    return True, f"command_exited_with_code={code}"
+    return False, ""
+
+
+def _extract_and_strip_heredocs(cmd: str) -> tuple[str, dict[str, str]]:
+    """Strip heredoc bodies before splitting outer shell segments; map placeholder tags to bodies."""
+    if "<<" not in cmd:
+        return cmd, {}
+    lines = cmd.splitlines()
+    out_lines: list[str] = []
+    heredocs: dict[str, str] = {}
+    i = 0
+    total = len(lines)
+    while i < total:
+        line = lines[i]
+        rebuilt: list[str] = []
+        pending: list[tuple[str, str, bool]] = []
+        in_single = False
+        in_double = False
+        j = 0
+        ln = len(line)
+        while j < ln:
+            ch = line[j]
+            if in_single:
+                rebuilt.append(ch)
+                if ch == "'":
+                    in_single = False
+                j += 1
+                continue
+            if ch == "\\" and j + 1 < ln:
+                rebuilt.append(ch)
+                rebuilt.append(line[j + 1])
+                j += 2
+                continue
+            if ch == "'" and not in_double:
+                in_single = True
+                rebuilt.append(ch)
+                j += 1
+                continue
+            if ch == '"':
+                in_double = not in_double
+                rebuilt.append(ch)
+                j += 1
+                continue
+            if (
+                not in_double
+                and ch == "#"
+                and (j == 0 or line[j - 1].isspace() or line[j - 1] in ";|&(")
+            ):
+                rebuilt.append(line[j:])
+                break
+            if (
+                not in_double
+                and ch == "<"
+                and j + 1 < ln
+                and line[j + 1] == "<"
+                and (j + 2 >= ln or line[j + 2] != "<")
+            ):
+                k = j + 2
+                strip_tabs = False
+                if k < ln and line[k] == "-":
+                    strip_tabs = True
+                    k += 1
+                while k < ln and line[k] in (" ", "\t"):
+                    k += 1
+                delim_chars: list[str] = []
+                d_quote = ""
+                while k < ln:
+                    dc = line[k]
+                    if d_quote:
+                        if dc == d_quote:
+                            d_quote = ""
+                        else:
+                            delim_chars.append(dc)
+                        k += 1
+                        continue
+                    if dc in ("'", '"'):
+                        d_quote = dc
+                        k += 1
+                        continue
+                    if dc == "\\" and k + 1 < ln:
+                        delim_chars.append(line[k + 1])
+                        k += 2
+                        continue
+                    if dc.isspace() or dc in ";|&()<>":
+                        break
+                    delim_chars.append(dc)
+                    k += 1
+                delim = "".join(delim_chars)
+                if delim:
+                    tag = f"__EH_HEREDOC_{len(heredocs) + len(pending)}__"
+                    op = "<<-" if strip_tabs else "<<"
+                    rebuilt.append(f"{op}{tag}")
+                    pending.append((tag, delim, strip_tabs))
+                    j = k
+                    continue
+            rebuilt.append(ch)
+            j += 1
+        out_lines.append("".join(rebuilt))
+        i += 1
+        for tag, delim, strip_tabs in pending:
+            body_lines: list[str] = []
+            while i < total:
+                cur_line = lines[i]
+                check_line = cur_line.lstrip("\t") if strip_tabs else cur_line
+                i += 1
+                if check_line == delim:
+                    break
+                body_lines.append(cur_line)
+            heredocs[tag] = "\n".join(body_lines)
+    return "\n".join(out_lines), heredocs
+
+
+def _extract_shell_substitutions(seg: str) -> list[str]:
+    """Extract inner command strings from active $(...), backticks, and <(...)/ >(...) substitutions."""
+    if "$(" not in seg and "`" not in seg and "<(" not in seg and ">(" not in seg:
+        return []
+    found: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if (ch == "$" and i + 1 < n and seg[i + 1] == "(") or (
+            not in_double and ch in ("<", ">") and i + 1 < n and seg[i + 1] == "("
+        ):
+            start = i + 2
+            depth = 1
+            j = start
+            sub_s = False
+            sub_d = False
+            while j < n and depth > 0:
+                sc = seg[j]
+                if sub_s:
+                    if sc == "'":
+                        sub_s = False
+                    j += 1
+                    continue
+                if sc == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if sc == "'" and not sub_d:
+                    sub_s = True
+                    j += 1
+                    continue
+                if sc == '"':
+                    sub_d = not sub_d
+                    j += 1
+                    continue
+                if not sub_d:
+                    if sc == "(":
+                        depth += 1
+                    elif sc == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                j += 1
+            inner = seg[start:j].strip()
+            if inner:
+                found.append(inner)
+            i = j + 1
+            continue
+        if ch == "`":
+            start = i + 1
+            j = start
+            while j < n:
+                if seg[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if seg[j] == "`":
+                    break
+                j += 1
+            inner = seg[start:j].strip()
+            if inner:
+                found.append(inner)
+            i = j + 1
+            continue
+        i += 1
+    return found
+
+
+def _extract_leading_shell_group(seg: str) -> tuple[bool, str]:
+    """Extract the inner text of a leading (...) or {...} group even if tokens trail it."""
+    if not seg or seg[0] not in ("(", "{"):
+        return False, ""
+    open_ch = seg[0]
+    close_ch = ")" if open_ch == "(" else "}"
+    depth = 0
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(seg)
+    while i < n:
+        ch = seg[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and not in_double:
+            in_single = True
+            i += 1
+            continue
+        if ch == '"':
+            in_double = not in_double
+            i += 1
+            continue
+        if not in_double:
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return True, seg[1:i].strip()
+        i += 1
+    return True, seg[1:].strip()
+
+
+def _strip_redirection_tokens(
+    tokens: Sequence[str],
+    heredocs: Mapping[str, str],
+) -> tuple[list[str], list[str], list[str]]:
+    """Remove shell redirection tokens; return (clean_tokens, attached_heredoc_bodies, herestrings)."""
+    clean: list[str] = []
+    hd_bodies: list[str] = []
+    herestrings: list[str] = []
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if tok == "--":
+            clean.extend(tokens[idx:])
+            break
+        hd_m = _HEREDOC_TAG_RE.fullmatch(tok)
+        if hd_m is not None:
+            body = heredocs.get(hd_m.group(1))
+            if body is not None:
+                hd_bodies.append(body)
+            idx += 1
+            continue
+        if tok in ("<<", "<<-") and idx + 1 < n:
+            nxt = tokens[idx + 1]
+            if nxt in heredocs:
+                hd_bodies.append(heredocs[nxt])
+            idx += 2
+            continue
+        if tok == "<<<" and idx + 1 < n:
+            herestrings.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("<<<") and len(tok) > 3:
+            herestrings.append(tok[3:])
+            idx += 1
+            continue
+        if tok in _DRY_RUN_SHELL_REDIR_OPS or _DRY_RUN_SHELL_REDIR_RE.match(tok) is not None:
+            idx += 1 if _DRY_RUN_SHELL_FD_DUP_RE.match(tok) is not None else 2
+            continue
+        if _SHELL_REDIR_PREFIX_RE.match(tok) is not None and not tok.startswith(("<(", ">(")):
+            idx += 1
+            continue
+        clean.append(tok)
+        idx += 1
+    return clean, hd_bodies, herestrings
+
+
+def _pytest_args_are_non_executing(args: Sequence[str]) -> bool:
+    if _tokens_have_dry_run_flag(args):
+        return True
+    for tok in args:
+        if tok == "--":
+            break
+        if tok.lower() in _PYTEST_NON_EXEC_FLAGS:
+            return True
+    return False
+
+
+def _sed_has_in_place_flag(args: Sequence[str]) -> bool:
+    for tok in args:
+        if tok == "--":
+            break
+        if tok == "--in-place" or tok.startswith("--in-place="):
+            return True
+        if tok.startswith("-") and not tok.startswith("--") and "i" in tok[1:]:
+            return True
+    return False
+
+
+def _target_matches_eval_patterns(
+    clean_tokens: Sequence[str],
+    target_idx: int,
+    eval_patterns: Sequence[re.Pattern[str]],
+    *,
+    extra_entrypoint_end: int | None = None,
+) -> bool:
+    """Return True iff an eval pattern genuinely binds the executed target/entrypoint."""
+    if not clean_tokens or target_idx < 0 or target_idx >= len(clean_tokens):
+        return False
+    end_idx = extra_entrypoint_end if extra_entrypoint_end is not None else target_idx + 1
+    end_idx = max(target_idx + 1, min(end_idx, len(clean_tokens)))
+    prefix_tokens = list(clean_tokens[:end_idx])
+    entrypoint_prefix = " ".join(prefix_tokens)
+    target_tok = clean_tokens[target_idx]
+    clean_seg = " ".join(clean_tokens)
+    before_target = " ".join(clean_tokens[:target_idx])
+    target_start = len(before_target) + (1 if before_target else 0)
+    target_end = target_start + len(target_tok)
+    masked_seg = clean_seg[:target_start] + "__NON_TARGET__" + clean_seg[target_end:]
+
+    for rx in eval_patterns:
+        if rx.search(target_tok) is not None or rx.search(entrypoint_prefix) is not None:
+            return True
+        match = rx.search(clean_seg)
+        if match is None:
+            continue
+        if target_start <= match.start() < target_end:
+            return True
+        if match.start() < target_start and match.end() >= target_end and rx.search(masked_seg) is None:
+            return True
+    return False
+
+
+def _extract_ast_dotted_name(node: ast.AST) -> tuple[str, ...]:
+    parts: list[str] = []
+    cur: ast.AST | None = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        parts.reverse()
+        return tuple(parts)
+    if parts:
+        parts.reverse()
+        return ("<expr>", *parts)
+    return ()
+
+
+def _ast_const_shell_cmd(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, (ast.List, ast.Tuple)):
+        parts: list[str] = []
+        for elt in node.elts:
+            if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                parts.append(shlex.quote(elt.value))
+            else:
+                return None
+        return " ".join(parts) if parts else None
+    return None
+
+
+def _is_readonly_open_call(call: ast.Call) -> bool:
+    mode_node: ast.AST | None = call.args[1] if len(call.args) >= 2 else None
+    for kw in call.keywords:
+        if kw.arg == "mode":
+            mode_node = kw.value
+    if mode_node is None:
+        return True
+    if isinstance(mode_node, ast.Constant) and isinstance(mode_node.value, str):
+        return mode_node.value in ("r", "rb", "rt", "U")
+    return False
+
+
+def _inline_python_executes_eval(
+    code: str,
+    eval_patterns: Sequence[re.Pattern[str]],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Return True if inline Python (-c / heredoc) actually invokes an eval/fit/run/subprocess path."""
+    if not code or not any(rx.search(code) for rx in eval_patterns):
+        return False
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        non_comment = "\n".join(
+            ln for ln in code.splitlines() if ln.strip() and not ln.lstrip().startswith("#")
+        )
+        return any(rx.search(non_comment) for rx in eval_patterns)
+
+    alias_to_mod: dict[str, str] = {}
+    eval_imported_names: set[str] = set()
+    subprocess_funcs: set[str] = set()
+    os_exec_funcs: set[str] = set()
+    runpy_funcs: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                alias_to_mod[bound] = alias.name
+                if any(rx.search(alias.name) or rx.search(bound) for rx in eval_patterns):
+                    eval_imported_names.add(bound)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            for alias in node.names:
+                bound = alias.asname or alias.name
+                full_name = f"{mod}.{alias.name}" if mod else alias.name
+                alias_to_mod[bound] = full_name
+                if mod == "subprocess" and alias.name in (
+                    "run",
+                    "Popen",
+                    "call",
+                    "check_call",
+                    "check_output",
+                ):
+                    subprocess_funcs.add(bound)
+                if mod == "os" and (
+                    alias.name in ("system", "popen") or alias.name.startswith(("exec", "spawn"))
+                ):
+                    os_exec_funcs.add(bound)
+                if mod == "runpy" and alias.name in ("run_path", "run_module"):
+                    runpy_funcs.add(bound)
+                if any(
+                    rx.search(mod) or rx.search(alias.name) or rx.search(full_name)
+                    for rx in eval_patterns
+                ):
+                    eval_imported_names.add(bound)
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        dotted = _extract_ast_dotted_name(node.func)
+        if not dotted:
+            continue
+        root = dotted[0]
+        leaf = dotted[-1]
+        root_mod = alias_to_mod.get(root, root)
+        root_mod_base = root_mod.split(".", 1)[0]
+
+        # 1. Subprocess / shell / dynamic execution calls
+        is_subprocess = (
+            (root_mod_base == "subprocess" and leaf in ("run", "Popen", "call", "check_call", "check_output"))
+            or (len(dotted) == 1 and root in subprocess_funcs)
+        )
+        is_os_exec = (
+            (root_mod_base == "os" and (leaf in ("system", "popen") or leaf.startswith(("exec", "spawn"))))
+            or (len(dotted) == 1 and root in os_exec_funcs)
+        )
+        if is_subprocess or is_os_exec:
+            if node.args:
+                const_cmd = _ast_const_shell_cmd(node.args[0])
+                if const_cmd is not None:
+                    if _has_executed_eval_entrypoint(const_cmd, eval_patterns, _depth=_depth + 1):
+                        return True
+                    continue
+            return True
+
+        is_runpy = (
+            (root_mod_base == "runpy" and leaf in ("run_path", "run_module"))
+            or (len(dotted) == 1 and root in runpy_funcs)
+        )
+        if is_runpy:
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                if any(rx.search(node.args[0].value) for rx in eval_patterns):
+                    return True
+                continue
+            return True
+
+        if len(dotted) == 1 and root in ("exec", "eval"):
+            return True
+
+        if root_mod_base in ("pytest", "unittest") and leaf == "main":
+            if node.args:
+                const_args = _ast_const_shell_cmd(node.args[0])
+                if const_args is not None and _pytest_args_are_non_executing(_split_shell_tokens(const_args)):
+                    continue
+            return True
+
+        # 2. Pure read-only builtins / reflection / schema helpers
+        if len(dotted) == 1:
+            if root == "open" and _is_readonly_open_call(node):
+                continue
+            if root in _INLINE_PY_READONLY_BUILTINS:
+                continue
+        if root_mod_base in _INLINE_PY_READONLY_MODULES:
+            continue
+        if leaf.lower() in _INLINE_PY_READONLY_METHODS:
+            continue
+
+        # 3. Direct invocation of an eval-imported module/symbol or eval/fit/run callable
+        if root in eval_imported_names:
+            return True
+        if _INLINE_PY_EVAL_CALL_RE.search(leaf) is not None:
+            return True
+
+    return False
+
+
+def _segment_executes_eval_entrypoint(
+    seg: str,
+    eval_patterns: Sequence[re.Pattern[str]],
+    heredocs: Mapping[str, str],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Return True if a single shell segment executes an eval entrypoint (not dry-run/passive)."""
+    if _depth > _DRY_RUN_MAX_DEPTH:
+        return False
+    stripped = _strip_unquoted_shell_comment(seg).strip()
+    if not stripped:
+        return False
+
+    # Active command/process substitutions execute regardless of outer head binary.
+    for sub_cmd in _extract_shell_substitutions(stripped):
+        if _has_executed_eval_entrypoint(sub_cmd, eval_patterns, _depth=_depth + 1):
+            return True
+
+    # Leading (...) or {...} shell groups (even with trailing tokens like `(...) --help`).
+    is_group, inner_group = _extract_leading_shell_group(stripped)
+    if is_group:
+        if not inner_group:
+            return False
+        return _has_executed_eval_entrypoint(inner_group, eval_patterns, _depth=_depth + 1)
+
+    tokens = _split_shell_tokens(stripped)
+    if not tokens:
+        return False
+
+    # Opaque `env -S` executes an inline command string.
+    if _has_opaque_env_split_string(tokens):
+        return any(rx.search(stripped) for rx in eval_patterns)
+
+    core_raw, _ = _strip_shell_wrappers(tokens)
+    core, hd_bodies, herestrings = _strip_redirection_tokens(core_raw, heredocs)
+    if not core:
+        return False
+
+    cmd_base = _normalize_cmd_base(core[0])
+
+    # Read-only `command -v` / `command -V` lookup.
+    if cmd_base == "command":
+        return False
+
+    # `find` is passive unless invoking `-exec`/`-execdir`/`-ok`/`-okdir`.
+    if cmd_base == "find":
+        find_name_args: list[str] = []
+        for f_i in range(1, len(core) - 1):
+            if core[f_i] in ("-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename"):
+                find_name_args.append(core[f_i + 1])
+        idx = 1
+        n = len(core)
+        while idx < n:
+            if core[idx] in ("-exec", "-execdir", "-ok", "-okdir"):
+                end_j = idx + 1
+                while end_j < n and core[end_j] not in (";", "+"):
+                    end_j += 1
+                sub_tokens = core[idx + 1 : end_j]
+                if sub_tokens:
+                    candidates_tokens: list[list[str]] = [sub_tokens]
+                    if find_name_args and any("{}" in t for t in sub_tokens):
+                        for name_arg in find_name_args:
+                            candidates_tokens.append([t.replace("{}", name_arg) for t in sub_tokens])
+                    for cand_toks in candidates_tokens:
+                        if _has_executed_eval_entrypoint(
+                            " ".join(shlex.quote(t) for t in cand_toks),
+                            eval_patterns,
+                            _depth=_depth + 1,
+                        ):
+                            return True
+                idx = end_j + 1
+                continue
+            idx += 1
+        return False
+
+    # `sed` without `-i`/`--in-place` is read-only; even with `-i`, only edits files.
+    if cmd_base == "sed":
+        if not _sed_has_in_place_flag(core[1:]):
+            return False
+        return False
+
+    # Hard-exclude passive / search / VCS / static-analysis head binaries.
+    if cmd_base in _PASSIVE_HEAD_BINARIES:
+        return False
+
+    # `eval`: concatenates arguments and runs them as shell code.
+    if cmd_base == "eval":
+        eval_body = " ".join(core[1:]).strip()
+        if not eval_body:
+            return False
+        return _has_executed_eval_entrypoint(eval_body, eval_patterns, _depth=_depth + 1)
+
+    # `source` / `.`: executes a shell script path.
+    if cmd_base in ("source", "."):
+        if len(core) < 2:
+            return False
+        if _tokens_have_dry_run_flag(core[2:]):
+            return False
+        return _target_matches_eval_patterns(core, 1, eval_patterns)
+
+    # `xargs`: unwrap xargs options to inspect executed utility.
+    if cmd_base == "xargs":
+        idx = 1
+        n = len(core)
+        while idx < n and core[idx].startswith("-"):
+            flag = core[idx]
+            if flag == "--":
+                idx += 1
+                break
+            if flag in ("-n", "-P", "-L", "-I", "-s", "-d", "-E", "--max-args", "--max-procs") and idx + 1 < n:
+                idx += 2
+            else:
+                idx += 1
+        if idx >= n:
+            return False
+        return _segment_executes_eval_entrypoint(
+            " ".join(shlex.quote(t) for t in core[idx:]),
+            eval_patterns,
+            {},
+            _depth=_depth + 1,
+        )
+
+    # Shell interpreters (`sh`, `bash`, `zsh`, `dash`, `ksh`).
+    if cmd_base in _SHELL_INTERPRETERS:
+        has_c = False
+        has_s = False
+        syntax_only = False
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-o", "+o", "--rcfile", "--init-file"):
+                idx += 2
+                continue
+            if tok.startswith("--"):
+                if tok == "--command":
+                    has_c = True
+                elif tok == "--noexec":
+                    syntax_only = True
+                elif tok in ("--help", "--version"):
+                    return False
+                idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                flags = tok[1:]
+                if "c" in flags:
+                    has_c = True
+                if "s" in flags:
+                    has_s = True
+                if "n" in flags:
+                    syntax_only = True
+                if flags.endswith("o"):
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if tok.startswith("+"):
+                idx += 1
+                continue
+            break
+        if syntax_only:
+            return False
+        if has_c:
+            if idx >= n:
+                return False
+            return _has_executed_eval_entrypoint(core[idx], eval_patterns, _depth=_depth + 1)
+        if has_s or idx >= n or core[idx] == "-":
+            for body in (*hd_bodies, *herestrings):
+                if _has_executed_eval_entrypoint(body, eval_patterns, _depth=_depth + 1):
+                    return True
+            return False
+        if _tokens_have_dry_run_flag(core[idx + 1 :]):
+            return False
+        return _target_matches_eval_patterns(core, idx, eval_patterns)
+
+    # Python interpreters (`python`, `python3`, `pypy3`, `.venv/bin/python`, ...).
+    if _is_python_interpreter_name(cmd_base):
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok == "-":
+                for body in (*hd_bodies, *herestrings):
+                    if _inline_python_executes_eval(body, eval_patterns, _depth=_depth):
+                        return True
+                return False
+            if tok == "--":
+                return False
+            if tok in ("-h", "--help", "-V", "--version"):
+                return False
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                idx += 2
+                continue
+            if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                idx += 1
+                continue
+            if _DRY_RUN_PY_SHORT_C_RE.match(tok) is not None:
+                c_pos = tok.index("c")
+                if c_pos + 1 < len(tok):
+                    inline_code = tok[c_pos + 1 :]
+                elif idx + 1 < n:
+                    inline_code = core[idx + 1]
+                else:
+                    return False
+                return _inline_python_executes_eval(inline_code, eval_patterns, _depth=_depth)
+            if _DRY_RUN_PY_SHORT_M_RE.match(tok) is not None:
+                m_pos = tok.index("m")
+                if m_pos + 1 < len(tok):
+                    mod = tok[m_pos + 1 :]
+                    mod_idx = idx
+                    mod_args = core[idx + 1 :]
+                else:
+                    if idx + 1 >= n:
+                        return False
+                    mod = core[idx + 1]
+                    mod_idx = idx + 1
+                    mod_args = core[idx + 2 :]
+                mod_norm = mod.lower().replace("-", "_")
+                mod_root = mod_norm.split(".", 1)[0]
+                if mod_norm in _PASSIVE_PYTHON_MODULES or mod_root in _PASSIVE_PYTHON_MODULES:
+                    return False
+                if mod_root == "pytest":
+                    if _pytest_args_are_non_executing(mod_args):
+                        return False
+                    return any(rx.search(" ".join(core)) for rx in eval_patterns)
+                if mod_root == "unittest":
+                    if _tokens_have_dry_run_flag(mod_args):
+                        return False
+                    return any(rx.search(" ".join(core)) for rx in eval_patterns)
+                if mod_root == "runpy":
+                    if mod_args and not _tokens_have_dry_run_flag(mod_args[1:]):
+                        return _target_matches_eval_patterns(core, mod_idx + 1, eval_patterns)
+                    return False
+                if mod_norm not in _DRY_RUN_OPAQUE_PY_MODS and _tokens_have_dry_run_flag(mod_args):
+                    return False
+                extra_end = mod_idx + 1
+                if mod_args and re.fullmatch(r"[A-Za-z0-9_:-]+", mod_args[0]):
+                    extra_end = mod_idx + 2
+                return _target_matches_eval_patterns(
+                    core,
+                    mod_idx,
+                    eval_patterns,
+                    extra_entrypoint_end=extra_end,
+                )
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            # Positional script path (`python3 path/to/script.py ...`)
+            script_args = core[idx + 1 :]
+            if _tokens_have_dry_run_flag(script_args):
+                return False
+            extra_end = idx + 1
+            if script_args and re.fullmatch(r"[A-Za-z0-9_:-]+", script_args[0]):
+                extra_end = idx + 2
+            return _target_matches_eval_patterns(
+                core,
+                idx,
+                eval_patterns,
+                extra_entrypoint_end=extra_end,
+            )
+        # Bare `python3 <<'PY'` reading stdin from heredoc/here-string.
+        for body in (*hd_bodies, *herestrings):
+            if _inline_python_executes_eval(body, eval_patterns, _depth=_depth):
+                return True
+        return False
+
+    # Standalone `pytest` binary.
+    if cmd_base in ("pytest", "py.test"):
+        if _pytest_args_are_non_executing(core[1:]):
+            return False
+        return any(rx.search(" ".join(core)) for rx in eval_patterns)
+
+    # Other script interpreters (`node`, `perl`, `ruby`, `php`, `lua`).
+    if cmd_base in _DRY_RUN_SCRIPT_INTERPRETERS:
+        idx = 1
+        n = len(core)
+        while idx < n:
+            tok = core[idx]
+            if tok in ("--", "-"):
+                return any(rx.search(body) for body in (*hd_bodies, *herestrings) for rx in eval_patterns)
+            if tok in ("-e", "-E", "-p", "--eval", "--print") or tok.startswith(("--eval=", "-e")):
+                inline = tok.split("=", 1)[1] if "=" in tok else (core[idx + 1] if idx + 1 < n else "")
+                return any(rx.search(inline) for rx in eval_patterns)
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if _tokens_have_dry_run_flag(core[idx + 1 :]):
+                return False
+            return _target_matches_eval_patterns(core, idx, eval_patterns)
+        return False
+
+    # Task/build/test runners (`make eval`, `cargo test`, `npm run eval`, etc.).
+    if cmd_base in _TASK_RUNNER_BINARIES:
+        if _tokens_have_dry_run_flag(core[1:]):
+            return False
+        end_idx = 1
+        while end_idx < len(core) and not core[end_idx].startswith("-"):
+            end_idx += 1
+        return _target_matches_eval_patterns(core, 0, eval_patterns, extra_entrypoint_end=end_idx)
+
+    # Direct executable (e.g. `./run_eval.py --seed 1`, `eval-suite run --fold 1`).
+    if _tokens_have_dry_run_flag(core[1:]):
+        return False
+    extra_end = 1
+    if len(core) > 1 and re.fullmatch(r"[A-Za-z0-9_:-]+", core[1]):
+        extra_end = 2
+    return _target_matches_eval_patterns(core, 0, eval_patterns, extra_entrypoint_end=extra_end)
+
+
+def _downstream_pipe_executes_stdin(d_core: Sequence[str]) -> str:
+    """Classify if a downstream pipe command executes piped stdin as 'shell', 'python', or ''."""
+    if not d_core:
+        return ""
+    d_base = _normalize_cmd_base(d_core[0])
+    if d_base in ("eval", "source", "."):
+        return "shell"
+    if d_base in _SHELL_INTERPRETERS:
+        idx = 1
+        n = len(d_core)
+        while idx < n:
+            tok = d_core[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in ("-o", "+o", "--rcfile", "--init-file"):
+                idx += 2
+                continue
+            if tok.startswith("--"):
+                if tok in ("--command", "--noexec", "--help", "--version"):
+                    return ""
+                idx += 1
+                continue
+            if tok.startswith("-") and tok != "-":
+                flags = tok[1:]
+                if "c" in flags or "n" in flags:
+                    return ""
+                if "s" in flags:
+                    return "shell"
+                if flags.endswith("o"):
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if tok.startswith("+"):
+                idx += 1
+                continue
+            return "shell" if tok == "-" else ""
+        return "shell"
+    if _is_python_interpreter_name(d_base):
+        idx = 1
+        n = len(d_core)
+        while idx < n:
+            tok = d_core[idx]
+            if tok == "-":
+                return "python"
+            if tok in ("--", "-h", "--help", "-V", "--version"):
+                return ""
+            if tok in ("-W", "-X", "--check-hash-based-pycs"):
+                idx += 2
+                continue
+            if tok.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+                idx += 1
+                continue
+            if _DRY_RUN_PY_SHORT_C_RE.match(tok) is not None or _DRY_RUN_PY_SHORT_M_RE.match(tok) is not None:
+                return ""
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            return ""
+        return "python"
+    if d_base == "xargs":
+        idx = 1
+        n = len(d_core)
+        while idx < n and d_core[idx].startswith("-"):
+            flag = d_core[idx]
+            if flag == "--":
+                idx += 1
+                break
+            if flag in ("-n", "-P", "-L", "-I", "-s", "-d", "-E", "--max-args", "--max-procs") and idx + 1 < n:
+                idx += 2
+            else:
+                idx += 1
+        if idx >= n:
+            # Bare xargs defaults to `echo`.
+            return ""
+        u_base = _normalize_cmd_base(d_core[idx])
+        if u_base in _PASSIVE_HEAD_BINARIES or u_base in ("sed", "command", "find"):
+            return ""
+        return "shell"
+    return ""
+
+
+def _has_executed_eval_entrypoint(
+    cmd: str,
+    eval_patterns: Sequence[re.Pattern[str]],
+    *,
+    _depth: int = 0,
+) -> bool:
+    """Return True iff cmd executes a non-dry-run entrypoint matching eval_patterns."""
+    if not cmd or not eval_patterns or _depth > _DRY_RUN_MAX_DEPTH:
+        return False
+    stripped_cmd, heredocs = _extract_and_strip_heredocs(cmd)
+    for raw_clause in _split_shell_clauses(stripped_cmd):
+        stripped_clause = _strip_unquoted_shell_comment(raw_clause).strip()
+        if not stripped_clause:
+            continue
+        for clause in _split_shell_bg_segments(stripped_clause):
+            pipe_parts = [part.strip() for part in _split_shell_pipes(clause) if part.strip()]
+            for p_idx, part in enumerate(pipe_parts):
+                # Check if this stage pipes eval-matching content into an executing interpreter.
+                part_hd_bodies = [
+                    heredocs[m.group(1)]
+                    for m in _HEREDOC_TAG_RE.finditer(part)
+                    if m.group(1) in heredocs
+                ]
+                part_has_match = any(rx.search(part) for rx in eval_patterns) or any(
+                    rx.search(body) for body in part_hd_bodies for rx in eval_patterns
+                )
+                if part_has_match and p_idx + 1 < len(pipe_parts):
+                    for downstream in pipe_parts[p_idx + 1 :]:
+                        d_core, _ = _strip_shell_wrappers(_split_shell_tokens(downstream))
+                        exec_mode = _downstream_pipe_executes_stdin(d_core)
+                        if exec_mode == "shell":
+                            if part_hd_bodies:
+                                if any(
+                                    _has_executed_eval_entrypoint(b, eval_patterns, _depth=_depth + 1)
+                                    for b in part_hd_bodies
+                                ):
+                                    return True
+                            else:
+                                return True
+                        elif exec_mode == "python":
+                            if part_hd_bodies:
+                                if any(
+                                    _inline_python_executes_eval(b, eval_patterns, _depth=_depth + 1)
+                                    for b in part_hd_bodies
+                                ):
+                                    return True
+                            else:
+                                return True
+
+                if _segment_executes_eval_entrypoint(part, eval_patterns, heredocs, _depth=_depth):
+                    return True
+    return False
+
+
 def _evaluate_post_tool_use(
     *,
     payload: Mapping[str, Any],
@@ -6646,36 +8220,45 @@ def _evaluate_post_tool_use(
         short_name = tool_name.split(":")[-1].split(".")[-1]
         if tool_name in SHELL_COMMAND_TOOLS or short_name in SHELL_COMMAND_TOOLS:
             cmd = _first_str(tool_args, ("command", "CommandLine", "cmd"))
-            if cmd and any(rx.search(cmd) for rx in conf.eval_command_patterns):
-                if _is_dry_run_eval_command(cmd, conf.eval_command_patterns):
-                    reason = "Skipped trial recording for dry-run or inspection command."
-                else:
-                    ledger_raw = conf.trial_ledger_path.strip()
-                    if ledger_raw:
-                        raw_path = Path(ledger_raw)
-                        shared_root = resolve_shared_state_root(cwd) if cwd else None
-                        ledger_p: Path | None = (
-                            raw_path
-                            if raw_path.is_absolute()
-                            else (shared_root / raw_path if shared_root is not None else None)
+            if cmd and (
+                "\\" in cmd or any(rx.search(cmd) for rx in conf.eval_command_patterns)
+            ):
+                if not _has_executed_eval_entrypoint(cmd, conf.eval_command_patterns):
+                    if any(rx.search(cmd) for rx in conf.eval_command_patterns):
+                        reason = (
+                            "Skipped trial recording for dry-run, inspection, or non-executed command."
                         )
-                        if ledger_p is not None:
-                            from .prereg import append_trial_record
+                else:
+                    failed, fail_reason = _extract_post_tool_failed(payload)
+                    if failed:
+                        reason = f"Skipped trial recording for failed command ({fail_reason})."
+                    else:
+                        ledger_raw = conf.trial_ledger_path.strip()
+                        if ledger_raw:
+                            raw_path = Path(ledger_raw)
+                            shared_root = resolve_shared_state_root(cwd) if cwd else None
+                            ledger_p: Path | None = (
+                                raw_path
+                                if raw_path.is_absolute()
+                                else (shared_root / raw_path if shared_root is not None else None)
+                            )
+                            if ledger_p is not None:
+                                from .prereg import append_trial_record
 
-                            scan_ws = Path(cwd) if cwd else shared_root
-                            observed_z = _extract_post_tool_z_stat(payload)
-                            try:
-                                row = append_trial_record(
-                                    ledger_p,
-                                    cmd=cmd,
-                                    z_stat=observed_z,
-                                    workspace_root=scan_ws,
-                                    now=now,
-                                )
-                                recorded_rule_ids = ("trials.recorded",)
-                                reason = f"Recorded monotonic trial K={row['trial_index']}."
-                            except OSError:
-                                pass
+                                scan_ws = Path(cwd) if cwd else shared_root
+                                observed_z = _extract_post_tool_z_stat(payload)
+                                try:
+                                    row = append_trial_record(
+                                        ledger_p,
+                                        cmd=cmd,
+                                        z_stat=observed_z,
+                                        workspace_root=scan_ws,
+                                        now=now,
+                                    )
+                                    recorded_rule_ids = ("trials.recorded",)
+                                    reason = f"Recorded monotonic trial K={row['trial_index']}."
+                                except OSError:
+                                    pass
     return HookDecision(
         harness=harness,
         event=event,

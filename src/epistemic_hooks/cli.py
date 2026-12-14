@@ -21,7 +21,15 @@ from .config import (
     load_config,
     resolve_shared_state_root,
 )
-from .prereg import append_trial_record, audit_report, format_report_audit
+from .prereg import (
+    append_trial_record,
+    audit_report,
+    audit_trial_ledger,
+    compact_trial_ledger,
+    format_report_audit,
+    format_trial_audit,
+    format_trial_compact,
+)
 
 
 def format_explanation(decision: HookDecision) -> str:
@@ -343,6 +351,74 @@ def _run_record_trial(argv: list[str]) -> int:
     return 0
 
 
+def _resolve_cli_ledger_path(root: Path, conf: EpistemicConfig) -> Path:
+    ledger_cfg = Path(conf.trial_ledger_path)
+    if ledger_cfg.is_absolute():
+        return ledger_cfg
+    shared_root = resolve_shared_state_root(str(root))
+    if shared_root is not None:
+        shared_candidate = shared_root / ledger_cfg
+        if shared_candidate.is_file() or not (root / ledger_cfg).is_file():
+            return shared_candidate
+    return root / ledger_cfg
+
+
+def _run_audit_trials(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="epistemic-hooks audit-trials",
+        description="Read-only diagnostics for the monotonic epistemic trial ledger.",
+    )
+    parser.add_argument("--cwd", default="", help="Workspace directory (default: current directory).")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    if not root.is_dir():
+        print(f"Error: working directory not found: {args.cwd}", file=sys.stderr)
+        return 2
+
+    conf = load_config(cwd=str(root))
+    ledger_path = _resolve_cli_ledger_path(root, conf)
+    summary = audit_trial_ledger(ledger_path, alpha=conf.check_report.hurdle_alpha)
+    if args.as_json:
+        print(json.dumps(summary, indent=2))
+    else:
+        print(format_trial_audit(summary))
+    return 0
+
+
+def _run_compact_trials(argv: list[str]) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="epistemic-hooks compact-trials",
+        description="Losslessly deduplicate brief_hashes in an existing epistemic_trials.jsonl ledger.",
+    )
+    parser.add_argument("--cwd", default="", help="Workspace directory (default: current directory).")
+    parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
+    args = parser.parse_args(argv)
+
+    root = Path(args.cwd).resolve() if args.cwd else Path.cwd()
+    if not root.is_dir():
+        print(f"Error: working directory not found: {args.cwd}", file=sys.stderr)
+        return 2
+
+    conf = load_config(cwd=str(root))
+    ledger_path = _resolve_cli_ledger_path(root, conf)
+    try:
+        result = compact_trial_ledger(ledger_path)
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    if args.as_json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(format_trial_compact(result))
+    return 0
+
+
 def _run_unlock_vault(argv: list[str]) -> int:
     import argparse
 
@@ -547,7 +623,7 @@ def _run_focus(argv: list[str]) -> int:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Primary CLI entrypoint supporting stdin hooks, --explain, check-report, record-trial, unlock-vault, loop, harvest, and focus."""
+    """Primary CLI entrypoint supporting stdin hooks, --explain, check-report, record-trial, audit-trials, compact-trials, unlock-vault, loop, harvest, and focus."""
     args_list = list(sys.argv[1:] if argv is None else argv)
 
     if args_list and args_list[0] == "check-report":
@@ -555,6 +631,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args_list and args_list[0] == "record-trial":
         return _run_record_trial(args_list[1:])
+
+    if args_list and args_list[0] == "audit-trials":
+        return _run_audit_trials(args_list[1:])
+
+    if args_list and args_list[0] == "compact-trials":
+        return _run_compact_trials(args_list[1:])
 
     if args_list and args_list[0] == "unlock-vault":
         return _run_unlock_vault(args_list[1:])
@@ -568,14 +650,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     if "--help" in args_list or "-h" in args_list:
         print(
             "Usage:\n"
-            "  epistemic-hooks                         Read hook JSON from stdin and write decision JSON\n"
-            "  epistemic-hooks --explain [options]     Inspect hook classification and wire output\n"
-            "  epistemic-hooks check-report [options]  Validate Git-preregistered experiment report\n"
-            "  epistemic-hooks record-trial [options]  Append a monotonic trial entry to the trial ledger\n"
-            "  epistemic-hooks unlock-vault [options]  Write an atomic holdout-vault unlock receipt\n"
-            "  epistemic-hooks loop <cmd> [options]    Run epistemic case preregistration and fit-gate loop (open|lock-spec|gate-fit|finish)\n"
-            "  epistemic-hooks harvest <cmd> [options] Run deduplicated primary-source harvester (reserve|release|record|annotate|close-wave|batch|check-title|export)\n"
-            "  epistemic-hooks focus [options]         Emit deduplicated active cases, probes, nulls, and priors\n"
+            "  epistemic-hooks                          Read hook JSON from stdin and write decision JSON\n"
+            "  epistemic-hooks --explain [options]      Inspect hook classification and wire output\n"
+            "  epistemic-hooks check-report [options]   Validate Git-preregistered experiment report\n"
+            "  epistemic-hooks record-trial [options]   Append a monotonic trial entry to the trial ledger\n"
+            "  epistemic-hooks audit-trials [options]   Inspect trial ledger K, hurdle, size, bursts, and manifests\n"
+            "  epistemic-hooks compact-trials [options] Losslessly deduplicate brief_hashes in the trial ledger\n"
+            "  epistemic-hooks unlock-vault [options]   Write an atomic holdout-vault unlock receipt\n"
+            "  epistemic-hooks loop <cmd> [options]     Run epistemic case preregistration and fit-gate loop (open|lock-spec|gate-fit|finish)\n"
+            "  epistemic-hooks harvest <cmd> [options]  Run deduplicated primary-source harvester (reserve|release|record|annotate|close-wave|batch|check-title|export)\n"
+            "  epistemic-hooks focus [options]          Emit deduplicated active cases, probes, nulls, and priors\n"
         )
         return 0
 
