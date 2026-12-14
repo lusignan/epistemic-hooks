@@ -1,7 +1,10 @@
 """Tests for v0.3.2: executed-entrypoint trial recording, exit-code exclusion, delta brief_hashes, audit-trials, and compact-trials."""
 from __future__ import annotations
 
+import builtins
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import re
@@ -10,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 _SRC_DIR = Path(__file__).resolve().parents[1] / "src"
@@ -678,6 +682,108 @@ class TestAuditAndCompactTrialsCLI(unittest.TestCase):
             self.assertFalse(second["compacted"])
             self.assertEqual(second["bytes_saved"], 0)
             self.assertTrue(second["verified_lossless"])
+
+            # Regression guard: neither src nor dst may hold an open file handle when
+            # os.replace(src, dst) runs (prevents Windows PermissionError and POSIX inode-lock races).
+            guard_ledger = Path(td) / "guard_trials.jsonl"
+            guard_ledger.write_text(legacy_raw, encoding="utf-8")
+            real_open = io.open
+            real_mkstemp = tempfile.mkstemp
+            real_close = os.close
+            real_replace = os.replace
+            open_by_path: dict[str, int] = {}
+            open_fds: dict[int, str] = {}
+            replace_calls: list[tuple[str, str]] = []
+
+            def _norm_path(path_obj: Any) -> str:
+                return os.path.normcase(os.path.realpath(os.fsdecode(path_obj)))
+
+            class _TrackedHandle:
+                def __init__(self, inner: Any, norm_p: str | None, owned_fd: int | None = None) -> None:
+                    self._inner = inner
+                    self._norm_p = norm_p
+                    self._owned_fd = owned_fd
+                    self._released = False
+
+                def _release(self) -> None:
+                    if not self._released:
+                        self._released = True
+                        if self._norm_p is not None:
+                            open_by_path[self._norm_p] = max(0, open_by_path.get(self._norm_p, 0) - 1)
+                        if self._owned_fd is not None:
+                            open_fds.pop(self._owned_fd, None)
+
+                def close(self) -> None:
+                    try:
+                        self._inner.close()
+                    finally:
+                        self._release()
+
+                def __enter__(self) -> _TrackedHandle:
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc: object) -> Any:
+                    try:
+                        return self._inner.__exit__(*exc)
+                    finally:
+                        self._release()
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            def _tracked_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+                fh = real_open(file, *args, **kwargs)
+                if isinstance(file, int):
+                    return _TrackedHandle(fh, open_fds.get(file), owned_fd=file)
+                norm_p = _norm_path(file)
+                open_by_path[norm_p] = open_by_path.get(norm_p, 0) + 1
+                return _TrackedHandle(fh, norm_p)
+
+            def _tracked_mkstemp(*args: Any, **kwargs: Any) -> tuple[int, str]:
+                fd, tmp_name = real_mkstemp(*args, **kwargs)
+                norm_p = _norm_path(tmp_name)
+                open_fds[fd] = norm_p
+                open_by_path[norm_p] = open_by_path.get(norm_p, 0) + 1
+                return fd, tmp_name
+
+            def _tracked_close(fd: int) -> None:
+                norm_p = open_fds.pop(fd, None)
+                if norm_p is not None:
+                    open_by_path[norm_p] = max(0, open_by_path.get(norm_p, 0) - 1)
+                real_close(fd)
+
+            def _tracked_replace(src: Any, dst: Any) -> None:
+                src_norm = _norm_path(src)
+                dst_norm = _norm_path(dst)
+                self.assertEqual(
+                    open_by_path.get(src_norm, 0),
+                    0,
+                    f"os.replace called while src still has open handle: {src}",
+                )
+                self.assertEqual(
+                    open_by_path.get(dst_norm, 0),
+                    0,
+                    f"os.replace called while dst still has open handle: {dst}",
+                )
+                replace_calls.append((src_norm, dst_norm))
+                real_replace(src, dst)
+
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(mock.patch.object(builtins, "open", side_effect=_tracked_open))
+                stack.enter_context(mock.patch.object(io, "open", side_effect=_tracked_open))
+                stack.enter_context(mock.patch.object(tempfile, "mkstemp", side_effect=_tracked_mkstemp))
+                stack.enter_context(mock.patch.object(os, "close", side_effect=_tracked_close))
+                stack.enter_context(mock.patch.object(os, "replace", side_effect=_tracked_replace))
+                guard_res = compact_trial_ledger(guard_ledger)
+            self.assertTrue(guard_res["compacted"])
+            self.assertTrue(guard_res["verified_lossless"])
+            self.assertEqual(len(replace_calls), 1)
+            self.assertEqual(open_by_path.get(_norm_path(guard_ledger), 0), 0)
+            self.assertTrue((guard_ledger.parent / f".{guard_ledger.name}.lock").is_file())
+            post_row = append_trial_record(guard_ledger, cmd="python3 eval.py --seed 16")
+            self.assertEqual(post_row["trial_index"], 16)
+            self.assertEqual(read_trial_count(guard_ledger), 16)
 
             # audit_trial_ledger on missing file returns clean empty summary.
             missing_audit = audit_trial_ledger(repo / ".agents" / "state" / "does_not_exist.jsonl")

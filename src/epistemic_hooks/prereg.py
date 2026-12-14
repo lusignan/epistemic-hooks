@@ -727,52 +727,52 @@ def append_trial_record(
             cmd=cmd,
         )
 
-    with ledger_path.open("a+b") as fh:
-        _lock_file(fh.fileno())
+    lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
+    with lock_path.open("a+b") as lock_fh:
+        _lock_file(lock_fh.fileno())
         try:
-            fh.seek(0)
-            existing_rows = _parse_trial_rows_from_bytes(fh.read())
-            prev_k = _count_trials_from_rows(existing_rows)
-            next_k = prev_k + 1
-            prior_map: dict[str, dict[str, str]] | None = None
-            if brief_hashes is not None and existing_rows:
-                reconstructed_prev = reconstruct_trial_brief_hashes(existing_rows)
-                for candidate_map in reversed(reconstructed_prev):
-                    if candidate_map is not None:
-                        prior_map = candidate_map
-                        break
+            with ledger_path.open("a+b") as fh:
+                fh.seek(0)
+                existing_rows = _parse_trial_rows_from_bytes(fh.read())
+                next_k = _count_trials_from_rows(existing_rows) + 1
+                prior_map: dict[str, dict[str, str]] | None = None
+                if brief_hashes is not None and existing_rows:
+                    for candidate_map in reversed(reconstruct_trial_brief_hashes(existing_rows)):
+                        if candidate_map is not None:
+                            prior_map = candidate_map
+                            break
 
-            row: dict[str, Any] = {
-                "trial_index": next_k,
-                "timestamp_utc": ts_utc,
-                "cmd_sha256": cmd_sha256,
-            }
-            if cmd_preview:
-                row["cmd_preview"] = cmd_preview
-            if label:
-                row["label"] = label
-            if metric:
-                row["metric"] = metric
-            if status:
-                row["status"] = status
-            if z_stat is not None and math.isfinite(z_stat):
-                row["z_stat"] = float(z_stat)
-            if brief_hashes is not None:
-                row.update(_encode_brief_snapshot_fields(brief_hashes, prior_map))
-                if primary_brief_rel and primary_brief_rel in brief_hashes:
-                    row["brief_path"] = primary_brief_rel
-                    row["brief_sha256"] = brief_hashes[primary_brief_rel]["sha256"]
-                    row["brief_git_blob"] = brief_hashes[primary_brief_rel]["git_blob"]
-                else:
-                    row["brief_sha256"] = ""
-                    row["brief_git_blob"] = ""
-            encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
-            fh.seek(0, os.SEEK_END)
-            fh.write(encoded)
-            fh.flush()
-            os.fsync(fh.fileno())
+                row: dict[str, Any] = {
+                    "trial_index": next_k,
+                    "timestamp_utc": ts_utc,
+                    "cmd_sha256": cmd_sha256,
+                }
+                if cmd_preview:
+                    row["cmd_preview"] = cmd_preview
+                if label:
+                    row["label"] = label
+                if metric:
+                    row["metric"] = metric
+                if status:
+                    row["status"] = status
+                if z_stat is not None and math.isfinite(z_stat):
+                    row["z_stat"] = float(z_stat)
+                if brief_hashes is not None:
+                    row.update(_encode_brief_snapshot_fields(brief_hashes, prior_map))
+                    if primary_brief_rel and primary_brief_rel in brief_hashes:
+                        row["brief_path"] = primary_brief_rel
+                        row["brief_sha256"] = brief_hashes[primary_brief_rel]["sha256"]
+                        row["brief_git_blob"] = brief_hashes[primary_brief_rel]["git_blob"]
+                    else:
+                        row["brief_sha256"] = ""
+                        row["brief_git_blob"] = ""
+                encoded = (json.dumps(row, separators=(",", ":")) + "\n").encode("utf-8")
+                fh.seek(0, os.SEEK_END)
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
         finally:
-            _unlock_file(fh.fileno())
+            _unlock_file(lock_fh.fileno())
     return row
 
 
@@ -1035,7 +1035,8 @@ def compact_trial_ledger(ledger_path: Path) -> dict[str, Any]:
     Preserves exact K, trial_index, cmd_sha256, z_stat, all metadata fields, and
     exact reconstructed brief_hashes on every row.
     """
-    if ledger_path.is_symlink():
+    lock_path = ledger_path.parent / f".{ledger_path.name}.lock"
+    if ledger_path.is_symlink() or lock_path.is_symlink():
         raise ValueError(f"Refusing to compact symlinked trial ledger: {ledger_path}")
     if not ledger_path.is_file():
         return {
@@ -1054,11 +1055,10 @@ def compact_trial_ledger(ledger_path: Path) -> dict[str, Any]:
             "verified_lossless": True,
         }
 
-    with ledger_path.open("r+b") as fh:
-        _lock_file(fh.fileno())
+    with lock_path.open("a+b") as lock_fh:
+        _lock_file(lock_fh.fileno())
         try:
-            fh.seek(0)
-            raw_bytes = fh.read()
+            raw_bytes = ledger_path.read_bytes()
             raw_rows = _parse_trial_rows_from_bytes(raw_bytes)
             compacted_rows, orig_reconstructed = _build_compacted_trial_rows(raw_rows)
             compacted_bytes = _serialize_trial_rows(compacted_rows)
@@ -1099,7 +1099,7 @@ def compact_trial_ledger(ledger_path: Path) -> dict[str, Any]:
                         tmp_path.unlink()
                     raise
         finally:
-            _unlock_file(fh.fileno())
+            _unlock_file(lock_fh.fileno())
 
     bytes_before = len(raw_bytes)
     bytes_after = len(compacted_bytes)
