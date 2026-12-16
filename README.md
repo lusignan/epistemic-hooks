@@ -1,5 +1,5 @@
 <p align="center">
-  <img alt="epistemic-hooks" src="assets/opengraph.svg" width="100%">
+  <img alt="epistemic-hooks" src="assets/opengraph.svg" width="70%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib evaluation-integrity hooks (`v0.3.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that enforce `PreToolUse` holdout-directory locks, `git reset`-proof multi-trial experiment accounting, and `Stop`-boundary stdout numeric provenance checks.
@@ -11,6 +11,18 @@ Zero-dependency Python 3.9+ stdlib evaluation-integrity hooks (`v0.3.2`, `mypy -
 - **Unverified or transposed report numbers:** When summarizing terminal output into Markdown reports, agents frequently hallucinate plausible decimals, paste stale numbers from earlier runs, or transpose metrics across model/entity columns (`ScopedValueLineage` swaps).
 
 ## Benchmarks and runtime overhead
+
+### Accuracy, violation recall, and false positives
+
+| Benchmark | Without `epistemic-hooks` | With `epistemic-hooks` |
+| --- | --- | --- |
+| End-to-end report number accuracy (12-run live A/B, report figures matched to tool stdout) | `75.83%` (`894/1,179`, `285` ungrounded) on Flagship Model Solo; `64.81%` (`943/1,455`, `512` ungrounded) on Mid-Tier Model Solo | **`100.00%` (`425/425`, `0` ungrounded)**, **+24.17 to +35.19 percentage points** |
+| Adversarial violation corpus (`benchmarks/bench_violation_corpus.py`, `1,800` evaluations) | `0.0%` (`0/36`) blocked without active hooks | **`100.0%` (`36/36`)** recall across all `6` failure categories at **`0.0%` (`0/36`)** false positives |
+| Entity- and metric-scoped value lineage (`benchmarks/bench_v030_mechanisms.py`, `1,500` evaluations) | Numeric-only regex catches `0.0%` (`0/15`) of swaps and falsely flags `80.0%` (`12/15`) of valid rounding and unit scaling | **`100.0%` (`15/15`)** cross-entity, cross-metric, and untrusted-producer swaps caught at **`0.0%` (`0/15`)** false positives |
+
+*The live A/B compares the two single-model baselines against the full `eutectic` plus `epistemic-hooks` suite across `4` tasks x `3` configurations. A false positive is a valid input that a check wrongly blocks.*
+
+### Hook dispatch latency
 
 Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`122` unit tests, `mypy --strict`, `0` LLM tokens):
 
