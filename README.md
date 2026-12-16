@@ -1,6 +1,58 @@
-# epistemic-hooks
+<p align="left">
+  <a href="#readme"><img alt="epistemic-hooks" src="assets/logo.svg" height="96"></a>
+</p>
 
 Zero-dependency Python 3.9+ stdlib evaluation-integrity hooks (`v0.3.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that enforce `PreToolUse` holdout-directory locks, `git reset`-proof multi-trial experiment accounting, and `Stop`-boundary stdout numeric provenance checks.
+
+## Why this exists
+
+- **Accidental holdout peeking during iterative modeling:** With shell and file-read tools, coding agents routinely inspect files under `data/holdout/` to debug feature pipelines, leaking out-of-sample distributions into model code.
+- **Silent multiple-testing inflation via `git reset`:** Agents running dozens of hyperparameter or architecture trials often discard failed branches via `git checkout` / `git reset`, hiding cumulative trial count `K` and reporting the lucky maximum without multiple-hypothesis adjustment.
+- **Unverified or transposed report numbers:** When summarizing terminal output into Markdown reports, agents frequently hallucinate plausible decimals, paste stale numbers from earlier runs, or transpose metrics across model/entity columns (`ScopedValueLineage` swaps).
+
+## Benchmarks and runtime overhead
+
+Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`122` unit tests, `mypy --strict`, `0` LLM tokens):
+
+| Execution Mode | Runs | Median (p50) | p95 | p99 |
+| --- | ---: | ---: | ---: | ---: |
+| Warm resident in-process `epistemic_hooks.decide()` | 2,000 | `0.450 ms` | `0.705 ms` | `0.735 ms` |
+| Cold CLI subprocess invocation (includes OS spawn and CPython startup) | 20 | `97.442 ms` | `105.890 ms` | `109.283 ms` |
+
+## How it works
+
+1. **`PreToolUse` holdout-vault glob interception:** Inspects file-read, grep, and shell command arguments prior to tool execution and denies reads targeting `vault_globs` outside authorized evaluation entrypoints (`eval_command_patterns`).
+2. **Untracked monotonic JSONL trial ledger and multi-trial significance threshold:** Appends every executed evaluation entrypoint to `.agents/state/epistemic_trials.jsonl`, which Git does not track, so `git reset --hard` cannot erase prior trials, and scales the required z-threshold (`compute_deflated_z_hurdle`) monotonically with `sqrt(2 * ln(K))` across `K` cumulative trials.
+3. **`Stop`-boundary entity/metric-scoped numeric lineage & 15-check Git audit:** Parses decimal metrics written into `governed_doc_globs` against captured session tool stdout using exact and bounded rounding-window matching (`0.47639 -> 0.48`), blocking ungrounded values or cross-metric swaps alongside a 15-check Git ancestry audit.
+
+Every command below was checked against `epistemic-hooks --help`. Rule IDs appear in the `reason` field of each decision.
+
+| Command or rule ID | Boundary | What it does |
+| --- | --- | --- |
+| `epistemic-hooks` (stdin JSON) | Hook | Reads one hook event and writes one decision JSON |
+| `epistemic-hooks --explain [--pretty]` | Shell | Shows hook classification and the wire response without a harness |
+| `epistemic-hooks check-report` | Shell, CI | Runs the 15 Git-preregistered report checks (`--pre-commit`, `--strict-reader`) |
+| `epistemic-hooks record-trial` | Shell | Appends one monotonic trial row to the ledger |
+| `epistemic-hooks audit-trials` | Shell | Shows ledger `K`, significance threshold, bursts, and manifests |
+| `epistemic-hooks compact-trials` | Shell | Losslessly deduplicates `brief_hashes` in an existing ledger |
+| Vault receipt subcommand (see `--help`) | Shell | Writes an atomic, HMAC-authenticated single-use holdout receipt |
+| `epistemic-hooks loop open\|lock-spec\|gate-fit\|finish` | Shell | Preregistered four-step experiment loop |
+| `epistemic-hooks harvest <cmd>` | Shell | Deduplicated primary-source harvester with PDF title guard |
+| `epistemic-hooks focus` | Shell | Emits active cases, probes, nulls, and priors |
+| `vault.holdout_access_denied` | `PreToolUse` | Denies reads of `vault_globs` paths without a valid receipt |
+| `vault.key_access_denied` | `PreToolUse` | Blocks direct reads of the vault HMAC key |
+| `trials.recorded` | `PostToolUse` | Records a successful evaluation entrypoint run as trial `K` |
+| `provenance.unverified_figure` | `PreToolUse` | Denies governed-doc decimals absent from session stdout (`strict`) |
+| `clock.future_timestamp` | `PreToolUse` | Denies timestamps beyond `now + max_clock_skew_seconds` |
+| `clock.placeholder_timestamp` | `PreToolUse`, `Stop` | Rejects placeholder times such as `14:2x` |
+| `citations.missing_path` | `PreToolUse`, `Stop` | Verifies linked and backticked repo paths exist |
+| `epistemic.transcript_unreadable` | `PreToolUse`, `Stop` | Flags missing or corrupt transcripts when `strict_transcript` is on |
+| `claims.unqueried_absence` | `Stop` | Blocks absence claims made without a query tool in the turn |
+| `claims.unqueried_recall` | `Stop` | Blocks empirical recall prose that has neither a query nor a source citation |
+| `claims.unquoted_attribution` | `Stop` | Blocks attribution claims lacking a verbatim quote |
+| `claims.unreachable_without_routes` | `Stop` | Requires unreachable-route claims to cite the routes heading |
+
+Turn-level escape hatches in the latest human message: `[bypass-epistemic]`, `[allow-derived-figures]`, `[allow-unqueried]`, `[allow-vault-read]`.
 
 ## Quickstart and hook setup
 
@@ -111,56 +163,6 @@ PYTHONPATH=src python3 -m epistemic_hooks --explain --pretty --harness antigravi
 ```
 
 Google Antigravity receives the same decision as `{"decision": "deny", "reason": "..."}` in `strict` mode, or `{"decision": "allow", "reason": "..."}` in the default `advisory` mode.
-
-## Why this exists
-
-- **Accidental holdout peeking during iterative modeling:** Given shell and file-read tools, coding agents routinely inspect files under `data/holdout/` to debug feature pipelines, leaking out-of-sample distributions into model code.
-- **Silent multiple-testing inflation via `git reset`:** Agents running dozens of hyperparameter or architecture trials often discard failed branches via `git checkout` / `git reset`, hiding cumulative trial count `K` and reporting the lucky maximum without multiple-hypothesis adjustment.
-- **Unverified or transposed report numbers:** When summarizing terminal output into Markdown reports, agents frequently hallucinate plausible decimals, paste stale numbers from earlier runs, or transpose metrics across model/entity columns (`ScopedValueLineage` swaps).
-
-## How it works
-
-1. **`PreToolUse` holdout-vault glob interception:** Inspects file-read, grep, and shell command arguments prior to tool execution and denies reads targeting `vault_globs` outside authorized evaluation entrypoints (`eval_command_patterns`).
-2. **Untracked monotonic JSONL trial ledger and multi-trial significance threshold:** Appends every executed evaluation entrypoint to `.agents/state/epistemic_trials.jsonl`, which Git does not track, so `git reset --hard` cannot erase prior trials, and scales the required z-threshold (`compute_deflated_z_hurdle`) monotonically with `sqrt(2 * ln(K))` across `K` cumulative trials.
-3. **`Stop`-boundary entity/metric-scoped numeric lineage & 15-check Git audit:** Parses decimal metrics written into `governed_doc_globs` against captured session tool stdout using exact and bounded rounding-window matching (`0.47639 -> 0.48`), blocking ungrounded values or cross-metric swaps alongside a 15-check Git ancestry audit.
-
-Every command below was checked against `epistemic-hooks --help`. Rule IDs appear in the `reason` field of each decision.
-
-| Command or rule ID | Boundary | What it does |
-| --- | --- | --- |
-| `epistemic-hooks` (stdin JSON) | Hook | Reads one hook event and writes one decision JSON |
-| `epistemic-hooks --explain [--pretty]` | Shell | Shows hook classification and the wire response without a harness |
-| `epistemic-hooks check-report` | Shell, CI | Runs the 15 Git-preregistered report checks (`--pre-commit`, `--strict-reader`) |
-| `epistemic-hooks record-trial` | Shell | Appends one monotonic trial row to the ledger |
-| `epistemic-hooks audit-trials` | Shell | Shows ledger `K`, significance threshold, bursts, and manifests |
-| `epistemic-hooks compact-trials` | Shell | Losslessly deduplicates `brief_hashes` in an existing ledger |
-| Vault receipt subcommand (see `--help`) | Shell | Writes an atomic, HMAC-authenticated single-use holdout receipt |
-| `epistemic-hooks loop open\|lock-spec\|gate-fit\|finish` | Shell | Preregistered four-step experiment loop |
-| `epistemic-hooks harvest <cmd>` | Shell | Deduplicated primary-source harvester with PDF title guard |
-| `epistemic-hooks focus` | Shell | Emits active cases, probes, nulls, and priors |
-| `vault.holdout_access_denied` | `PreToolUse` | Denies reads of `vault_globs` paths without a valid receipt |
-| `vault.key_access_denied` | `PreToolUse` | Blocks direct reads of the vault HMAC key |
-| `trials.recorded` | `PostToolUse` | Records a successful evaluation entrypoint run as trial `K` |
-| `provenance.unverified_figure` | `PreToolUse` | Denies governed-doc decimals absent from session stdout (`strict`) |
-| `clock.future_timestamp` | `PreToolUse` | Denies timestamps beyond `now + max_clock_skew_seconds` |
-| `clock.placeholder_timestamp` | `PreToolUse`, `Stop` | Rejects placeholder times such as `14:2x` |
-| `citations.missing_path` | `PreToolUse`, `Stop` | Verifies linked and backticked repo paths exist |
-| `epistemic.transcript_unreadable` | `PreToolUse`, `Stop` | Flags missing or corrupt transcripts when `strict_transcript` is on |
-| `claims.unqueried_absence` | `Stop` | Blocks absence claims made without a query tool in the turn |
-| `claims.unqueried_recall` | `Stop` | Blocks empirical recall prose with no query and no source citation |
-| `claims.unquoted_attribution` | `Stop` | Blocks attribution claims lacking a verbatim quote |
-| `claims.unreachable_without_routes` | `Stop` | Requires unreachable-route claims to cite the routes heading |
-
-Turn-level escape hatches in the latest human message: `[bypass-epistemic]`, `[allow-derived-figures]`, `[allow-unqueried]`, `[allow-vault-read]`.
-
-## Benchmarks and runtime overhead
-
-Measured on **Python 3.14.3 (`Darwin arm64`)** via `python3 benchmarks/bench_epistemic.py --assert-p50-ms 5.0 --assert-p99-ms 50.0` (`122` unit tests, `mypy --strict`, `0` LLM tokens):
-
-| Execution Mode | Runs | Median (p50) | p95 | p99 |
-| --- | ---: | ---: | ---: | ---: |
-| Warm resident in-process `epistemic_hooks.decide()` | 2,000 | `0.450 ms` | `0.705 ms` | `0.735 ms` |
-| Cold CLI subprocess invocation (includes OS spawn and CPython startup) | 20 | `97.442 ms` | `105.890 ms` | `109.283 ms` |
 
 ## Explicit non-goals and limitations
 
