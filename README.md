@@ -1,5 +1,5 @@
-<p align="left">
-  <a href="#readme"><img alt="epistemic-hooks" src="assets/logo.svg" height="96"></a>
+<p align="center">
+  <img alt="epistemic-hooks" src="assets/opengraph.svg" width="100%">
 </p>
 
 Zero-dependency Python 3.9+ stdlib evaluation-integrity hooks (`v0.3.2`, `mypy --strict`, `0` LLM tokens) for **Claude Code** and **Google Antigravity (`agy`)** that enforce `PreToolUse` holdout-directory locks, `git reset`-proof multi-trial experiment accounting, and `Stop`-boundary stdout numeric provenance checks.
@@ -170,8 +170,6 @@ Google Antigravity receives the same decision as `{"decision": "deny", "reason":
 - **Rounding-window collision trade-off:** Bounded rounding-window tolerance prevents false blocks when an agent rounds `0.47639` from stdout to `0.48`, which means two distinct stdout metrics within the same rounding bucket require entity/metric label scoping (`ScopedValueLineage`) to disambiguate.
 - **Independent-trial approximation in `compute_deflated_z_hurdle`:** Scaling the z-threshold with `sqrt(2 * ln(K))` bounds family-wise selection bias under extreme-value normal approximations; highly correlated parameter sweeps should still be validated on a single untouched final holdout lock.
 
-## Architecture docs and provenance
+## Architecture
 
 See [`docs/`](docs/) for the 15-check Git evaluation-ancestry specification, `ScopedValueLineage` schema, and hook exit-code reference.
-
-Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
