@@ -16,7 +16,7 @@ Zero-dependency Python 3.9+ stdlib evaluation-integrity hooks (`v0.3.2`, `mypy -
 
 | Benchmark | Without `epistemic-hooks` | With `epistemic-hooks` |
 | --- | --- | --- |
-| End-to-end report number accuracy (12-run live A/B, report figures matched to tool stdout) | `75.83%` (`894/1,179`, `285` ungrounded) on Flagship Model Solo; `64.81%` (`943/1,455`, `512` ungrounded) on Mid-Tier Model Solo | **`100.00%` (`425/425`, `0` ungrounded)**, **+24.17 to +35.19 percentage points** |
+| Report figure provenance (exploratory 12-run pilot: `4` tasks x `3` configs, figures matched to tool stdout) | `75.83%` (`894/1,179`, `285` ungrounded) on ungated Flagship Solo; `64.81%` (`943/1,455`, `512` ungrounded) on ungated Mid-Tier Solo | **`100.00%` (`425/425`, `0` ungrounded)** enforced by strict `Stop`-hook refusal |
 | Adversarial violation corpus (`benchmarks/bench_violation_corpus.py`, `1,800` evaluations) | `0.0%` (`0/36`) blocked without active hooks | **`100.0%` (`36/36`)** recall across all `6` failure categories at **`0.0%` (`0/36`)** false positives |
 | Entity- and metric-scoped value lineage (`benchmarks/bench_v030_mechanisms.py`, `1,500` evaluations) | Numeric-only regex catches `0.0%` (`0/15`) of swaps and falsely flags `80.0%` (`12/15`) of valid rounding and unit scaling | **`100.0%` (`15/15`)** cross-entity, cross-metric, and untrusted-producer swaps caught at **`0.0%` (`0/15`)** false positives |
 
@@ -47,7 +47,7 @@ Every command below was checked against `epistemic-hooks --help`. Rule IDs appea
 | `epistemic-hooks record-trial` | Shell | Appends one monotonic trial row to the ledger |
 | `epistemic-hooks audit-trials` | Shell | Shows ledger `K`, significance threshold, bursts, and manifests |
 | `epistemic-hooks compact-trials` | Shell | Losslessly deduplicates `brief_hashes` in an existing ledger |
-| Vault receipt subcommand (see `--help`) | Shell | Writes an atomic, HMAC-authenticated single-use holdout receipt |
+| `epistemic-hooks unlock-vault` | Shell | Writes an atomic, HMAC-authenticated single-use holdout receipt |
 | `epistemic-hooks loop open\|lock-spec\|gate-fit\|finish` | Shell | Preregistered four-step experiment loop |
 | `epistemic-hooks harvest <cmd>` | Shell | Deduplicated primary-source harvester with PDF title guard |
 | `epistemic-hooks focus` | Shell | Emits active cases, probes, nulls, and priors |
@@ -185,3 +185,5 @@ Google Antigravity receives the same decision as `{"decision": "deny", "reason":
 ## Architecture
 
 See [`docs/`](docs/) for the 15-check Git evaluation-ancestry specification, `ScopedValueLineage` schema, and hook exit-code reference.
+
+Architected and specified by Zac de Lusignan under deterministic AST, `mypy --strict`, and invariant test gates. Zero-dependency Python 3.9+ stdlib implementation synthesized with coding-agent assistance and verified against reproducible local benchmarks.
